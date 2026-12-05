@@ -37,6 +37,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -63,6 +64,8 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 	"github.com/misakano7545/workbuddy2api-panel/internal/usage"
+	"sort"
+	"github.com/misakano7545/workbuddy2api-panel/internal/ratelimit"
 )
 
 // appVersion 面板与 /status 里展示的版本；CI 用 -X 注入。
@@ -653,6 +656,10 @@ func startLocked(base string) (*runningServer, error) {
 	sessRouter.StartGC()
 	rs.sessRouter = sessRouter
 
+	// 2026-12-06：模型限流跟踪器（上游 v2026.12.4.1721 新增，桌面版 main.go:448）。
+	// 面板与网关共用同一个实例（面板 cfg.ModelLimits + server cfg.ModelLimits）。
+	modelLimits := newModelLimitsTracker(p, up, rec, live, filepath.Join(dataDir, "state.json"))
+
 	pn := panel.New(panel.Config{
 		Pool:             p,
 		ProxyPool:        proxies,
@@ -674,6 +681,7 @@ func startLocked(base string) (*runningServer, error) {
 		RescueToday:      server.RescueToday,
 		StickyCount:      sessRouter.Count,
 		ModelFallback:    func() map[string]string { return live.Load().ModelFallback },
+		ModelLimits:      modelLimits,
 	})
 	rs.pn = pn
 
@@ -713,8 +721,11 @@ func startLocked(base string) (*runningServer, error) {
 	sch.StartBalanceRefresh(schedCtx, 5*time.Minute)
 	sch.StartTaskSweep(schedCtx, 15*time.Minute)
 	sch.StartModelWindowProbe(schedCtx)
+	// 2026-12-06：启动模型限流跟踪器（与上游 main.go:629 对应）
+	modelLimits.Start(schedCtx)
 
 	server.BuildVersion = appVersion
+
 	gw := server.NewHandler(server.Config{
 		Pool:                  p,
 		Upstream:              up,
@@ -737,6 +748,8 @@ func startLocked(base string) (*runningServer, error) {
 		HeadKeepalive: 1500 * time.Millisecond,
 		// ⑧：降级路由表（上游 main.go:575，与面板同款）。只传 panel 不传 handler 则降级不生效。
 		ModelFallback: func() map[string]string { return live.Load().ModelFallback },
+		// 2026-12-06：模型限流 tracker（与面板共用同一实例）。
+		ModelLimits: modelLimits,
 		// 静态字段与 Live 快照同值（Live 为 nil 时的回退；正常走 Live）。
 		TTSEnabled:            feats.TTSEnabled,
 		ASREnabled:            feats.ASREnabled,
@@ -1062,6 +1075,147 @@ func realmAwareAvailableForModel(p *pool.Pool) func(model string) []string {
 		realm, bare := server.ResolveModel(model)
 		return p.WeightedAvailableUIDsForModelRealm(bare, realm)
 	}
+}
+
+// stateSibling 返回 stateFile 同目录下的另一文件路径（照抄 cmd/server/wiring.go）。
+func stateSibling(stateFile, name string) string {
+	return filepath.Join(filepath.Dir(stateFile), name)
+}
+
+// newModelLimitsTracker 模型限流跟踪器（照抄 cmd/server/wiring.go 的 newModelLimitsTracker）。
+// v2026.12.4.1721 新增：桌面版装配，iOS 侧也要有，否则面板限流页空、降级链不按策略走。
+func newModelLimitsTracker(p *pool.Pool, up *upstream.Client, rec *usage.Recorder, live *livecfg.Holder, stateFile string) *ratelimit.Tracker {
+	path := stateSibling(stateFile, "model_limits.json")
+	return ratelimit.NewTracker(ratelimit.TrackerConfig{
+		Path: path,
+		Deps: ratelimit.Deps{
+			Usage: func(d time.Duration) []ratelimit.UsageRow {
+				var w usage.Window
+				if d > 0 {
+					w.Hours = int(math.Ceil(d.Hours()))
+					if w.Hours < 1 {
+						w.Hours = 1
+					}
+				}
+				rows := rec.ModelWindow(w)
+				out := make([]ratelimit.UsageRow, 0, len(rows))
+				for _, r := range rows {
+					out = append(out, ratelimit.UsageRow{
+						Realm: r.Realm, UID: r.UID, Model: r.Model,
+						Tokens: r.Tokens, Requests: r.Requests, Errors: r.Errors, Credits: r.Credits,
+						FirstAt: r.FirstAt,
+					})
+				}
+				return out
+			},
+			UsageSince: func(since time.Time, d time.Duration) []ratelimit.UsageRow {
+				from := since
+				if d > 0 {
+					if start := time.Now().Add(-d); start.After(from) {
+						from = start
+					}
+				}
+				rows := rec.ModelWindow(usage.Window{From: from, To: time.Now()})
+				out := make([]ratelimit.UsageRow, 0, len(rows))
+				for _, r := range rows {
+					out = append(out, ratelimit.UsageRow{
+						Realm: r.Realm, UID: r.UID, Model: r.Model,
+						Tokens: r.Tokens, Requests: r.Requests, Errors: r.Errors, Credits: r.Credits,
+						FirstAt: r.FirstAt,
+					})
+				}
+				return out
+			},
+			Accounts: func() []ratelimit.Account {
+				list := p.List()
+				out := make([]ratelimit.Account, 0, len(list))
+				for _, s := range list {
+					a := ratelimit.Account{
+						UID: s.UID, Nickname: s.Nickname, Realm: s.Realm,
+						Credits:  float64(s.Credits),
+						Cooling:  s.Cooling,
+						Disabled: s.Disabled,
+						Paused:   s.Paused,
+					}
+					if n := len(s.RateLimitedModels); n > 0 {
+						a.RateLimited = make([]ratelimit.RateLimit, 0, n)
+						for _, rl := range s.RateLimitedModels {
+							a.RateLimited = append(a.RateLimited, ratelimit.RateLimit{
+								Model: rl.Model, Kind: rl.Kind, Reason: rl.Reason,
+								Until: rl.Until, ResetAt: rl.ResetAt,
+							})
+						}
+					}
+					out = append(out, a)
+				}
+				return out
+			},
+			Realms: func() []string {
+				seen := map[string]bool{"cn": true, "global": true}
+				for _, s := range p.List() {
+					if s.Realm != "" {
+						seen[s.Realm] = true
+					}
+				}
+				out := make([]string, 0, len(seen))
+				for r := range seen {
+					out = append(out, r)
+				}
+				sort.Strings(out)
+				return out
+			},
+			Rates: func(realm string) map[string]string {
+				if up == nil {
+					return nil
+				}
+				return up.ModelRatesSnapshot(realm)
+			},
+			Models: func(realm string) []string {
+				if up == nil {
+					return nil
+				}
+				snap := up.ModelRatesSnapshot(realm)
+				if len(snap) == 0 {
+					return nil
+				}
+				out := make([]string, 0, len(snap))
+				for m := range snap {
+					out = append(out, m)
+				}
+				sort.Strings(out)
+				return out
+			},
+			Fallback: func() map[string]string {
+				if live == nil {
+					return nil
+				}
+				return live.Load().ModelFallback
+			},
+			Hidden: func(realm string) map[string]bool {
+				if live == nil {
+					return nil
+				}
+				liveSnap := live.Load()
+				if len(liveSnap.HiddenModels) == 0 {
+					return nil
+				}
+				out := make(map[string]bool)
+				for key := range liveSnap.HiddenModels {
+					r, bare, ok := strings.Cut(key, ":")
+					if !ok || r != realm {
+						continue
+					}
+					out[bare] = true
+				}
+				if len(out) == 0 {
+					return nil
+				}
+				return out
+			},
+			Now: time.Now,
+		},
+		Logf: log.Printf,
+	})
 }
 
 func main() {}

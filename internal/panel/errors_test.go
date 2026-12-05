@@ -75,6 +75,10 @@ func TestAggregateErrorsTruncationKinds(t *testing.T) {
 			Text: `WARN: [server] stream 上游未给终态就结束（无 finish_reason、无 data: [DONE]，12394 个有效帧）→ 按截断收尾`,
 			TS:   time.Now(),
 		},
+		{
+			Text: `WARN: [server] stream acct=示例号(00000002) model=deepseek-v4.1-flash: 工具调用流在末帧 usage 前结束（finish="tool_calls"，客户端拿到的参数可能半截）`,
+			TS:   time.Now(),
+		},
 	})
 	byKey := map[string]ErrStat{}
 	for _, r := range got {
@@ -82,6 +86,9 @@ func TestAggregateErrorsTruncationKinds(t *testing.T) {
 	}
 	if r, ok := byKey["正文截断（finish=length）"]; !ok || r.Sev != sevWarn {
 		t.Fatalf("正文截断应单独成类：%+v", got)
+	}
+	if r, ok := byKey["工具调用被剪断（无 usage）"]; !ok || r.Sev != sevWarn {
+		t.Fatalf("工具调用被剪断应单独成类：%+v", got)
 	}
 	if r, ok := byKey["上游断流（已补截断终态）"]; !ok || r.Sev != sevWarn {
 		t.Fatalf("上游断流应单独成类：%+v", got)
@@ -228,6 +235,11 @@ func TestErrorSummaryEndpoint(t *testing.T) {
 	}
 	if got.Scanned != 1 || len(got.Rows) != 1 || got.Rows[0].Kind != "模型限流(6004)" || got.UpdatedAt == "" {
 		t.Fatalf("端点输出不合契约：%+v", got)
+	}
+	// last_unix 是前端「标为已读」的比较基准（issue #288）：缺了它只能退回时分秒，
+	// 跨天就分不清新旧。
+	if got.Rows[0].LastUnix == 0 {
+		t.Fatalf("rows 缺 last_unix：%+v", got.Rows[0])
 	}
 }
 

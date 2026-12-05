@@ -29,6 +29,25 @@ func TestIdentityRewritten(t *testing.T) {
 	}
 }
 
+// TraeCode 自述句（hub 2026-11-24 本机 CN 号池实测）：上游按
+// 「interactive agent in TraeCode」连续短语判非官方渠道（400 11-128）。
+// 只删 in TraeCode 这一段，句子其余部分与行为指令原样保留；单独出现的
+// TraeCode / Trae IDE / Cursor 等词不在指纹内，不得误伤。
+func TestTraeCodeIntroRewritten(t *testing.T) {
+	in := "You are an interactive agent in TraeCode that helps the USER with coding tasks."
+	out := sanitizeText(in)
+	if strings.Contains(out, "in TraeCode") {
+		t.Errorf("TraeCode intro not rewritten: %q", out)
+	}
+	if !strings.Contains(out, "You are an interactive agent that helps the USER with coding tasks.") {
+		t.Errorf("sentence tail should survive: %q", out)
+	}
+	// 散词不在指纹内：单独出现不动。
+	if out := sanitizeText("TraeCode is a code editor."); strings.Contains(out, "\u200b") || out != "TraeCode is a code editor." {
+		t.Errorf("standalone mention should be untouched: %q", out)
+	}
+}
+
 // 桌面版（claude-desktop-3p / Agent SDK）的身份句以逗号接后继内容，结尾不是句号。
 // 回归用例：匹配串曾带结尾句号，导致该形态漏网、指纹原样发上游 → 400 code=11128。
 func TestIdentityDesktopVariantRewritten(t *testing.T) {
@@ -491,7 +510,7 @@ func TestPrepareBodyRewritesDeepSeekHarness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, _, _ := prepareBodyOpt(body, true, true, nil, nil, nil, "", nil, "", "", false, 0, "")
+	out, _, _ := prepareBodyOpt(body, true, true, nil, nil, nil, "", nil, "", "", false, 0, "", "")
 
 	var got map[string]any
 	if err := json.Unmarshal(out, &got); err != nil {
@@ -561,20 +580,22 @@ func TestBrandScopeIdentityLeavesUserMessages(t *testing.T) {
 	}
 }
 
-// TestBrandScopeDefaultGlobal 默认值：Client 未配置作用域时按 all 处理。
+// TestBrandScopeDefaultGlobal 默认值：Client 未配置作用域时只改身份消息（issue #318）。
+// 用户数据（user / assistant / tool）必须原样透传：这条规则是为 system 里的身份句写的，
+// 套到用户原文上会让「原样复述」「文件里的标识符」被静默改写。
 func TestBrandScopeDefaultGlobal(t *testing.T) {
 	var c Client
 	c.SanitizeFingerprints.Store(true)
-	if !c.brandScopeGlobal() {
-		t.Error("默认应为 all（brandScopeGlobal=true）")
-	}
-	c.SanitizeBrandScope.Store("identity")
 	if c.brandScopeGlobal() {
-		t.Error("identity 应返回 false")
+		t.Error("默认应为 identity（brandScopeGlobal=false）")
+	}
+	c.SanitizeBrandScope.Store("all")
+	if !c.brandScopeGlobal() {
+		t.Error("all 应返回 true")
 	}
 	c.SanitizeBrandScope.Store("")
-	if !c.brandScopeGlobal() {
-		t.Error("空值应回落 all")
+	if c.brandScopeGlobal() {
+		t.Error("空值应回落 identity")
 	}
 }
 
@@ -676,7 +697,7 @@ func TestPrepareBodyRewritesDshPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, _, _ := prepareBodyOpt(body, true, true, nil, nil, nil, "", nil, "", "", false, 0, "")
+	out, _, _ := prepareBodyOpt(body, true, true, nil, nil, nil, "", nil, "", "", false, 0, "", "")
 	if strings.Contains(string(out), "Tokens prefixed with @") {
 		t.Fatalf("出站 body 仍带指纹: %s", out)
 	}
