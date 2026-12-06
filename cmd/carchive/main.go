@@ -649,7 +649,15 @@ func startLocked(base string) (*runningServer, error) {
 		// 2026-12-06 修（Codex 插件审查）：上游新版默认 720h（30 天，覆盖 AT 寿命），
 		// scheduler 零值会回落旧的 7 天——刚登录的号前 21 天不会 refresh，
 		// 等服务端 RT 死透才发现。显式传 30 天。
-		KeepaliveRefreshWindow: 720 * time.Hour})
+		KeepaliveRefreshWindow: 720 * time.Hour,
+		// 2026-12-06 用户定：手机 App 不做签到/积分类任务（电脑端负责）。
+		// 关掉签到/旅行/活跃/网页活跃/成长队列；token 保活也关（电脑端每天跑）。
+		CheckinDisabled:    true,
+		TravelDisabled:     true,
+		ActivityDisabled:   true,
+		WebActivityDisabled: true,
+		KeepaliveDisabled:  true,
+		GrowthDisabled:     true})
 	rs.sch = sch
 
 	// 配置页后端（④）：LoadConfig 回显当前生效值（Live 快照），SaveConfig 合并落盘 + 热应用。
@@ -740,8 +748,9 @@ func startLocked(base string) (*runningServer, error) {
 		sch.Run(schedCtx)
 	}()
 	// 上游默认间隔：余额刷新 5 分钟、补领清扫 15 分钟、额度窗口探针缺省开。
+	// 2026-12-06 用户定：手机端只保留余额刷新（选号需要）和额度窗口探针（限流需要）。
+	// 补领清扫（领积分）关掉——电脑端负责。
 	sch.StartBalanceRefresh(schedCtx, 5*time.Minute)
-	sch.StartTaskSweep(schedCtx, 15*time.Minute)
 	sch.StartModelWindowProbe(schedCtx)
 	// 2026-12-06：启动模型限流跟踪器（与上游 main.go:629 对应）
 	modelLimits.Start(schedCtx)
