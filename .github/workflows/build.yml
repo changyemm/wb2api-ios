@@ -1,269 +1,121 @@
-name: build-dylib
+name: WB2API standalone IPA
 
-# 构建单个 .dylib，macos-latest + Apple clang（2026-11-22 改）：
-#   根因：GOOS=darwin 编的 Go runtime 带 macOS 独有符号
-#   （_notify_is_valid_token、_xpc_date_create_from_current，iOS 的
-#   libSystem 里没有；弱链接下加载失败是静默的——不崩、没日志、端口
-#   不通）。GOOS=ios + c-archive 是 gomobile bind -target=ios 的官
-#   方路线。仓库已公开，macOS runner 额度无限，不用 ubuntu+zig 了。
-#   步骤：GOOS=ios c-archive（xcrun clang wrapper）→ patch .a 兜底
-#   → Apple clang -Wl,-all_load 链 dylib → install_name_tool
-#   → ldid -S（brew 装不上就 codesign ad-hoc 兜底）→ otool 五项
-#   校验 + python 全验 → artifact
-#   注：zig 链不了 platform=2 的 .o（报 invalid platform:
-#   aarch64-ios），所以 Linux+zig 链接路线已废弃；Linux+zig 编
-#   GOOS=ios 归档本身是通的（2026-11-22 本机实测），只是链接必须
-#   用 Apple clang（或不改 .a、改最终 dylib 的平台标记）。
-#   注 2：链接时多加 -framework Security——Go runtime 引用 Security
-#   符号（darwin 产物实测 7 个 Sec 符号），只加 CoreFoundation 会
-#   链不上。
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
+    branches: [standalone-app]
   pull_request:
+    branches: [standalone-app]
   workflow_dispatch:
 
-jobs:
-  build:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
+permissions:
+  contents: read
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-          cache: true
+      - name: Check Go packages
+        run: |
+          go vet ./cmd/carchive
+          go test ./...
+      - name: Exercise the C API and local HTTP authentication
+        run: |
+          CGO_ENABLED=1 go build -buildmode=c-shared -o "$RUNNER_TEMP/libwb2api.so" ./cmd/carchive
+          python3 app/ci/smoke.py "$RUNNER_TEMP/libwb2api.so"
 
-      - name: Xcode / iOS SDK 检查
+  ipa:
+    needs: gateway
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Check the iOS SDK and install XcodeGen
         run: |
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
-          xcrun --sdk iphoneos --find clang
-
-      - name: Version (upstream 约定：上海时间 vYYYY.M.D.HMM)
-        id: ver
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            V="${GITHUB_REF#refs/tags/v}"
-          else
-            V="$(TZ=Asia/Shanghai date +%Y.%-m.%-d.%-H%M)"
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iPhoneOS SDK $sdk"
+          test "${sdk%%.*}" -ge 26
+          if ! command -v xcodegen >/dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
           fi
-          echo "version=$V" >> "$GITHUB_OUTPUT"
-          echo "version=$V"
+          xcodegen --version
 
-      - name: go vet (carchive 入口)
-        run: go vet ./cmd/carchive/
-
-      - name: go test (上游单测)
-        run: go test ./... 2>&1 | tail -30
-
-      - name: Build c-archive (GOOS=ios, xcrun clang)
+      - name: Build the arm64 iOS Go archive and bridging declarations
         run: |
-          cat > /tmp/ios-clang.sh <<'EOF'
+          mkdir -p app/Generated
+          export IPHONEOS_DEPLOYMENT_TARGET=16.0
+          export APP_IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export APP_IOS_CLANG="$(xcrun --sdk iphoneos --find clang)"
+          export CC="$RUNNER_TEMP/ios-clang"
+          cat > "$CC" <<'WRAPPER'
           #!/bin/sh
-          SDK=iphoneos
-          exec "$(xcrun --sdk $SDK --find clang)" \
-               -arch arm64 \
-               -isysroot "$(xcrun --sdk $SDK --show-sdk-path)" \
-               -miphoneos-version-min=14.0 "$@"
-          EOF
-          chmod +x /tmp/ios-clang.sh
-          export CGO_ENABLED=1 GOOS=ios GOARCH=arm64
-          export CC=/tmp/ios-clang.sh
-          go build -trimpath \
-            -ldflags="-s -w -X main.appVersion=${{ steps.ver.outputs.version }}" \
-            -buildmode=c-archive -o libwb2api.a ./cmd/carchive
-          ls -l libwb2api.a libwb2api.h
+          exec "$APP_IOS_CLANG" -target "arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET" -isysroot "$APP_IOS_SDK" "$@"
+          WRAPPER
+          chmod +x "$CC"
+          version="$(TZ=Asia/Shanghai date +%Y.%-m.%-d.%-H%M)"
+          CGO_ENABLED=1 GOOS=ios GOARCH=arm64 go build -trimpath \
+            -ldflags="-s -w -X main.appVersion=$version" \
+            -buildmode=c-archive -o app/Generated/libwb2api.a ./cmd/carchive
 
-      - name: Patch archive platform (兜底：正常应已是 iOS(2))
+      - name: Generate the project and link the unsigned device app
         run: |
-          python3 scripts/patch_archive_platform.py libwb2api.a libwb2api-ios.a
-          ls -l libwb2api-ios.a
+          cd app
+          xcodegen generate --spec project.yml
+          xcodebuild -project WB2API.xcodeproj -scheme WB2API \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 
-      - name: Link tweak dylib (Apple clang, -all_load)
+      - name: Verify and package the unsigned IPA
         run: |
-          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
-          # ui.m（ObjC，ARC）：手势/悬浮球/WKWebView 面板。单独编（-fobjc-arc 只作用于 .m）。
-          xcrun --sdk iphoneos clang -arch arm64 \
-            -target arm64-apple-ios14.0 \
-            -isysroot "$SDK_PATH" \
-            -fobjc-arc -c tweak/ui.m -o ui.o
-          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib \
-            -target arm64-apple-ios14.0 \
-            -isysroot "$SDK_PATH" \
-            -Wl,-all_load libwb2api-ios.a \
-            -framework CoreFoundation -framework Foundation -framework CoreGraphics -framework Security -framework UIKit -framework WebKit -lresolv \
-            -o wb2api.dylib tweak/tweak.c ui.o
-          install_name_tool -id "@rpath/wb2api.dylib" wb2api.dylib
-          ls -l wb2api.dylib
-
-      - name: Sign (ldid -S, 装不上就 codesign ad-hoc 兜底)
-        run: |
-          if ! command -v ldid >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install ldid || true
+          mkdir -p "$RUNNER_TEMP/package/Payload"
+          cd "$RUNNER_TEMP/package"
+          product=Payload/WB2API.app
+          ditto "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/WB2API.app" "$product"
+          test -x "$product/WB2API"
+          test -f "$product/PanelSettings.js"
+          test ! -e "$product/embedded.mobileprovision"
+          test ! -d "$product/_CodeSignature"
+          if codesign --display "$product/WB2API" 2>/dev/null; then
+            echo "::error::Release executable contains a signature"
+            exit 1
           fi
-          if command -v ldid >/dev/null 2>&1; then
-            ldid -S wb2api.dylib
-            echo "ldid 签名成功"
-          else
-            codesign --force --sign - wb2api.dylib
-            echo "codesign ad-hoc 签名成功"
-          fi
+          xcrun lipo -verify_arch arm64 "$product/WB2API"
+          xcrun vtool -show-build "$product/WB2API" | grep -E 'platform IOS$'
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          bundle = Path("Payload/WB2API.app")
+          with (bundle / "Info.plist").open("rb") as handle:
+              info = plistlib.load(handle)
+          identifier = info["CFBundleIdentifier"]
+          assert identifier == "com.wb2api.app"
+          assert info["CFBundlePackageType"] == "APPL"
+          assert set(info["UIBackgroundModes"]) == {"audio", "fetch"}
+          assert set(info["BGTaskSchedulerPermittedIdentifiers"]) == {
+              identifier + ".refresh", identifier + ".continued.*"
+          }
+          assert not list(bundle.rglob("*.a"))
+          assert not list(bundle.rglob("wb2api*.dylib"))
+          PY
+          /usr/bin/zip -qry "$GITHUB_WORKSPACE/WB2API-unsigned.ipa" Payload
+          unzip -tq "$GITHUB_WORKSPACE/WB2API-unsigned.ipa"
 
-      - name: Diagnose init sections (查 __mod_init_func 在哪)
-        run: |
-          echo "--- 段/节表（只看名字）---"
-          otool -l wb2api.dylib | grep -E "segname|sectname"
-          echo "--- rt0 / _wb_ctor 符号在不在 ---"
-          nm -m wb2api.dylib | grep -iE "rt0|_wb_ctor" || echo "（nm 没找到 rt0/_wb_ctor）"
-          echo "--- __mod_init_func 节的原始 otool 输出 ---"
-          otool -l wb2api.dylib | grep -B2 -A6 "__mod_init_func" || echo "（otool 没找到 __mod_init_func 节）"
-
-      - name: Verify (otool 五项 + python 全验)
-        run: |
-          echo "--- 1. LC_LOAD_DYLINKER 必须为 0 ---"
-          test "$(otool -l wb2api.dylib | grep -c LC_LOAD_DYLINKER)" = "0"
-          echo "--- 2. LC_BUILD_VERSION platform 必须为 2 ---"
-          otool -l wb2api.dylib | grep -A3 LC_BUILD_VERSION
-          otool -l wb2api.dylib | grep -A3 LC_BUILD_VERSION | grep -q "platform 2"
-          echo "--- 3. __LLVM 必须为 0 ---"
-          test "$(otool -l wb2api.dylib | grep -c __LLVM)" = "0"
-          echo "--- 4. nm WBStart 必须有 ---"
-          nm -gU wb2api.dylib | grep WBStart
-          echo "--- 4b. UIKit/WebKit 必须链上（v1.1 原生 UI）---"
-          otool -L wb2api.dylib | grep -q "UIKit.framework" && otool -L wb2api.dylib | grep -q "WebKit.framework"
-          echo "--- 5. codesign 必须能正常显示 ---"
-          codesign -dv wb2api.dylib
-          python3 - <<'EOF'
-          import struct
-          data = open('wb2api.dylib','rb').read()
-          assert struct.unpack('<I', data[:4])[0] == 0xfeedfacf, "不是 Mach-O 64"
-          ncmds, = struct.unpack('<I', data[16:20])
-          off = 32
-          symoff = nsyms = stroff = 0
-          has_chained = False
-          has_infoonly = False
-          for _ in range(ncmds):
-              cmd, size = struct.unpack('<II', data[off:off+8])
-              # 注意：LC_REQ_DYLD 位（0x80000000）会置位，要先屏蔽再比
-              base_cmd = cmd & 0x7fffffff
-              if base_cmd == 0x34:
-                  has_chained = True
-              if base_cmd == 0x22:
-                  has_infoonly = True
-              if cmd == 0x32:
-                  platform, minos, sdk, _ = struct.unpack('<IIII', data[off+8:off+24])
-                  print(f"LC_BUILD_VERSION platform={platform} minos={minos:#x}")
-                  assert platform == 2, "平台标记不对"
-              if cmd == 0x2:
-                  symoff, nsyms, stroff, _ = struct.unpack('<IIII', data[off+8:off+24])
-              if cmd == 0xd:
-                  name_off, = struct.unpack('<I', data[off+8:off+12])
-                  end = data.index(b'\x00', off+name_off)
-                  ident = data[off+name_off:end].decode()
-                  print("LC_ID_DYLIB:", ident)
-                  assert ident == "@rpath/wb2api.dylib", "install name 不对"
-              if cmd == 0x1d:
-                  doff, dsize = struct.unpack('<II', data[off+8:off+16])
-                  assert dsize > 0, "无签名"
-                  smagic, slen, scount = struct.unpack('>III', data[doff:doff+12])
-                  assert smagic == 0xfade0cc0, "签名 superblob 魔数不对"
-                  blobs = {struct.unpack('>I', data[doff+12+i*8:doff+16+i*8])[0] for i in range(scount)}
-                  assert 0 in blobs, "签名里无 CodeDirectory"
-                  print(f"签名 OK: superblob len={slen} blobs={sorted(hex(b) for b in blobs)}")
-              if cmd == 0xc:
-                  name_off, = struct.unpack('<I', data[off+8:off+12])
-                  end = data.index(b'\x00', off+name_off)
-                  print("链接库:", data[off+name_off:end].decode())
-              off += size
-          # 现代绑定：必须有 chained fixups，不能是老式 LC_DYLD_INFO_ONLY
-          assert has_chained, "缺 LC_DYLD_CHAINED_FIXUPS（现代绑定）"
-          assert not has_infoonly, "仍有老式 LC_DYLD_INFO_ONLY"
-          print("绑定方式：LC_DYLD_CHAINED_FIXUPS（现代），无 LC_DYLD_INFO_ONLY")
-          names = set()
-          undef = set()
-          for i in range(nsyms):
-              n_strx, n_type, n_sect, n_desc, n_value = struct.unpack('<IBBHQ', data[symoff+i*16:symoff+i*16+16])
-              if n_type & 0x0e == 0x0e:
-                  end = data.index(b'\x00', stroff+n_strx)
-                  names.add(data[stroff+n_strx:end].decode('utf-8','replace'))
-              if n_sect == 0 and (n_type & 0x0e) == 0x00 and (n_type & 0x01):
-                  end = data.index(b'\x00', stroff+n_strx)
-                  undef.add(data[stroff+n_strx:end].decode('utf-8','replace'))
-          for s in ('_WBStart','_WBStop','_WBVersion','_WBJSON','_WBFree','_WBAPIKey'):
-              assert s in names, f"缺少导出符号 {s}"
-          print("WB 导出符号齐全:", sorted(n for n in names if n.startswith('_WB') and not n.endswith('_cgo_zero')))
-          # GOOS=darwin 的产物带 macOS 独有符号，GOOS=ios 必须没有
-          for s in ('_notify_is_valid_token','_xpc_date_create_from_current'):
-              assert s not in undef, f"仍有 macOS 独有符号 {s}"
-          print("无 macOS 独有符号（_notify_is_valid_token、_xpc_date_create_from_current 均已消除）")
-          # 初始化顺序：Go runtime 必须在 _wb_ctor 之前，否则构造器调 WBStart 会死锁
-          # 两种格式：老式 __mod_init_func（64 位指针）；新式 __init_offsets
-          # （Xcode 16+/ld_prime：__TEXT 里的 32 位偏移，相对镜像基址；
-          # 2026-11-22 Run #5/#6 因此红过——Apple clang 产物只有新式，
-          # 旧脚本只认老式，查出来是空列表）
-          import bisect
-          syms = []
-          for i in range(nsyms):
-              n_strx, n_type, n_sect, n_desc, n_value = struct.unpack('<IBBHQ', data[symoff+i*16:symoff+i*16+16])
-              if n_sect != 0:
-                  end = data.index(b'\x00', stroff+n_strx)
-                  syms.append((n_value, data[stroff+n_strx:end].decode('utf-8','replace')))
-          syms.sort()
-          addrs = [s[0] for s in syms]
-          def symname(addr):
-              k = bisect.bisect_right(addrs, addr) - 1
-              return syms[k][1] if k >= 0 else '?'
-          ncmds2, = struct.unpack('<I', data[16:20])
-          off2 = 32
-          order = []
-          init_fmt = None
-          for _ in range(ncmds2):
-              cmd2, size2 = struct.unpack('<II', data[off2:off2+8])
-              if cmd2 == 0x19:
-                  nsects2, = struct.unpack('<I', data[off2+64:off2+68])
-                  soff2 = off2 + 72
-                  for i2 in range(nsects2):
-                      sname2 = data[soff2:soff2+16].rstrip(b'\x00').decode()
-                      if sname2 == '__mod_init_func':
-                          init_fmt = 'mod_init_func'
-                          addr2, sz2 = struct.unpack('<QQ', data[soff2+32:soff2+48])
-                          foff2, = struct.unpack('<I', data[soff2+48:soff2+52])
-                          for j2 in range(sz2//8):
-                              ptr2, = struct.unpack('<Q', data[foff2+j2*8:foff2+j2*8+8])
-                              order.append(symname(ptr2))
-                      elif sname2 == '__init_offsets':
-                          init_fmt = 'init_offsets'
-                          addr2, sz2 = struct.unpack('<QQ', data[soff2+32:soff2+48])
-                          foff2, = struct.unpack('<I', data[soff2+48:soff2+52])
-                          for j2 in range(sz2//4):
-                              off32, = struct.unpack('<I', data[foff2+j2*4:foff2+j2*4+4])
-                              order.append(symname(off32))
-                      soff2 += 80
-              off2 += size2
-          print(f"初始化函数格式: {init_fmt}，顺序:", order)
-          # GOOS=ios 的 runtime 入口是 __rt0_arm64_ios_lib，darwin 是 __rt0_arm64_darwin_lib
-          rt0 = [n for n in order if n.startswith('__rt0_arm64_') and n.endswith('_lib')]
-          assert rt0 and '_wb_ctor' in order, "初始化函数缺失"
-          assert order.index(rt0[0]) < order.index('_wb_ctor'), "Go runtime 必须在 _wb_ctor 之前"
-          EOF
-
-      - name: Upload dylib
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: wb2api.dylib
-          path: |
-            wb2api.dylib
-            libwb2api.h
-
-      # 诊断用：Verify 失败时也上传，方便下载下来看看到底缺了什么
-      - name: Upload dylib (diagnose, always)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: wb2api-diagnose
-          path: |
-            wb2api.dylib
-            libwb2api.h
+          path: WB2API-unsigned.ipa
+          archive: false
+          if-no-files-found: error
