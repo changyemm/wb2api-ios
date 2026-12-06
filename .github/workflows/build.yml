@@ -93,7 +93,7 @@ jobs:
             echo "::error::Release executable contains a signature"
             exit 1
           fi
-          xcrun lipo -verify_arch arm64 "$product/WB2API"
+          xcrun lipo "$product/WB2API" -verify_arch arm64
           xcrun vtool -show-build "$product/WB2API" | grep -E 'platform IOS$'
           python3 - <<'PY'
           import plistlib
