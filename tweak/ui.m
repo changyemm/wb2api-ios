@@ -687,6 +687,21 @@ typedef NS_ENUM(NSInteger, WB2APIStatus) {
     }];
 }
 
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    // 2026-12-06 修（Codex 插件审查）：面板只应停在本机 127.0.0.1:7863。
+    // 用户点面板里的外部链接时，不在 WebView 内导航（防 key 暴露面扩大、防面板被外部页替换）。
+    NSURL *u = navigationAction.request.URL;
+    NSString *host = u.host;
+    NSNumber *port = u.port;
+    BOOL ok = [host isEqualToString:@"127.0.0.1"] && (port == nil || [port intValue] == 7863);
+    if (ok || navigationAction.navigationType == WKNavigationTypeOther) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+    } else {
+        decisionHandler(WKNavigationActionPolicyCancel);
+        [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
+    }
+}
+
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     // 验无溢出：scrollWidth 应 <= innerWidth，否则移动端 CSS 没兜住，记日志备查。
     [webView evaluateJavaScript:@"window.__wb2apiOverflow===true"

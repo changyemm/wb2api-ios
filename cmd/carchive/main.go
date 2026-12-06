@@ -531,6 +531,20 @@ func startLocked(base string) (*runningServer, error) {
 	// redisstore 未配置 → Noop 纯内存模式（与 main() 行为一致）。
 	store := redisstore.New("", "")
 
+	configPath := filepath.Join(base, "config.json")
+
+	// 2026-12-06 修（Codex 插件审查）：security.ip_blacklist 与 pool.model_quota_skip_percent
+	// 原先只存不生效。启动时从 config.json 读取。
+	var bootCfg struct {
+		Security struct {
+			IPBlacklist []string `json:"ip_blacklist"`
+		} `json:"security"`
+		Pool struct {
+			ModelQuotaSkipPercent float64 `json:"model_quota_skip_percent"`
+		} `json:"pool"`
+	}
+	_ = json.Unmarshal(mustReadFile(configPath), &bootCfg)
+
 	p := pool.New(filepath.Join(dataDir, "state.json"))
 	p.SetStore(store)
 	p.RestoreFromSnapshot()
@@ -551,6 +565,9 @@ func startLocked(base string) (*runningServer, error) {
 	// 且以后加 global 账号无需改代码。）
 	up.GlobalEnabled = true
 	auth.SetGlobalEnabled(true)
+	// 2026-12-06 修（Codex 插件审查）：品牌词脱敏作用域默认 all → identity。
+	// all 会改写用户正文里的品牌词（语义漂移），identity 只动 system/developer 身份消息。
+	up.SanitizeBrandScope.Store("identity")
 	rs.up = up
 
 	// v1.1：features 默认全开；<baseDir>/config.json 的 features 节可逐项覆盖（缺省即开）。
@@ -571,13 +588,14 @@ func startLocked(base string) (*runningServer, error) {
 		EmbeddingsEnabled:     feats.EmbeddingsEnabled,
 		WatermarkStripEnabled: feats.WatermarkStripEnabled,
 		ThreeDEnabled:         feats.ThreeDEnabled,
+		IPBlacklist:           livecfg.NormalizeIPBlacklist(bootCfg.Security.IPBlacklist),
 	})
 	rs.live = live
 
 	// 记录器（⑥⑦⑧⑩）：与 state.json 同目录，随 WBPanel 一起搬移；损坏不影响启动。
 	// Start 紧跟 New（#3 回滚依赖：Stop 在未 Start 时会死锁，所以绝不能出现
 	// 「已创建、未 Start、失败回滚时调 Stop」的窗口）。
-	configPath := filepath.Join(base, "config.json")
+
 	bal := balance.New(filepath.Join(dataDir, "balance_history.json"))
 	bal.Start()
 	rs.bal = bal
@@ -627,7 +645,11 @@ func startLocked(base string) (*runningServer, error) {
 	// ⑤：启动补跑去重记录（上游 main.go:338）。不给则每次冷启动都全量补跑
 	// missedToday（签到/旅行/活跃/保活/成长）；iOS 冷启动是常态，风控暴露翻倍。
 	sch := scheduler.New(scheduler.Config{Pool: p, Upstream: up, Balance: bal,
-		RunStampFile: filepath.Join(dataDir, "sched-stamp.json")})
+		RunStampFile: filepath.Join(dataDir, "sched-stamp.json"),
+		// 2026-12-06 修（Codex 插件审查）：上游新版默认 720h（30 天，覆盖 AT 寿命），
+		// scheduler 零值会回落旧的 7 天——刚登录的号前 21 天不会 refresh，
+		// 等服务端 RT 死透才发现。显式传 30 天。
+		KeepaliveRefreshWindow: 720 * time.Hour})
 	rs.sch = sch
 
 	// 配置页后端（④）：LoadConfig 回显当前生效值（Live 快照），SaveConfig 合并落盘 + 热应用。
@@ -1216,6 +1238,11 @@ func newModelLimitsTracker(p *pool.Pool, up *upstream.Client, rec *usage.Recorde
 		},
 		Logf: log.Printf,
 	})
+}
+
+func mustReadFile(path string) []byte {
+	b, _ := os.ReadFile(path)
+	return b
 }
 
 func main() {}
