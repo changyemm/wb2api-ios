@@ -43,6 +43,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -97,6 +98,7 @@ type runningServer struct {
 	proxiesDone chan struct{}     // proxies.Run 退出时关闭（#8）
 	sessRouter  *session.Router   // 会话粘性路由（v1.2.6：teardown 里 StopGC）
 	schedCancel context.CancelFunc
+	sweepDone   <-chan struct{}
 	schedDone   chan struct{} // sch.Run 退出时关闭（#1）
 	serveDone   chan struct{} // Serve goroutine 退出时关闭（#7/#9）
 	logStop     chan struct{} // 日志守卫的停信号（#E）
@@ -338,6 +340,7 @@ func (rs *runningServer) teardownImpl() {
 	// 等调度器与代理的 goroutine 退出（各最多 2 秒），避免它们还在用
 	// 即将被关闭的 pool/upstream。
 	waitDone(rs.schedDone, 2*time.Second, "sch.Run")
+	waitDone(rs.sweepDone, 2*time.Second, "task sweep")
 	waitDone(rs.proxiesDone, 2*time.Second, "proxies.Run")
 	waitDone(rs.logDone, 2*time.Second, "logGuard")
 	if rs.srv != nil {
@@ -640,36 +643,30 @@ func startLocked(base string) (*runningServer, error) {
 		}
 	}
 
-	// scheduler：余额采样记录器挂在余额刷新之后（nil = 不采样）。
-	// 默认排程：签到 9/21 点、旅行 9/21 点、活跃 10 点、保活 22 点、成长 11 点；面板手动签到/保活走它。
-	// ⑤：启动补跑去重记录（上游 main.go:338）。不给则每次冷启动都全量补跑
-	// missedToday（签到/旅行/活跃/保活/成长）；iOS 冷启动是常态，风控暴露翻倍。
-	sch := scheduler.New(scheduler.Config{Pool: p, Upstream: up, Balance: bal,
+	// 在启动任何排程前读取手机设置。坏配置保留在原处，网关仍可提供聊天和面板。
+	schedule, scheduleErr := loadMobileSchedule(configPath)
+	if scheduleErr != nil {
+		log.Printf("[wb2api] 读取或写入手机排程失败，使用默认排程: %v", scheduleErr)
+		schedule = defaultMobileSchedule()
+	}
+	sch := scheduler.New(scheduler.Config{
+		Pool: p, Upstream: up, Balance: bal, MobileSchedule: true,
 		RunStampFile: filepath.Join(dataDir, "sched-stamp.json"),
-		// 2026-12-06 修（Codex 插件审查）：上游新版默认 720h（30 天，覆盖 AT 寿命），
-		// scheduler 零值会回落旧的 7 天——刚登录的号前 21 天不会 refresh，
-		// 等服务端 RT 死透才发现。显式传 30 天。
-		KeepaliveRefreshWindow: 720 * time.Hour,
-		// 2026-12-06 用户定：手机 App 不做签到/积分类任务（电脑端负责）。
-		// 关掉签到/旅行/活跃/网页活跃/成长队列；token 保活也关（电脑端每天跑）。
-		CheckinDisabled:    true,
-		TravelDisabled:     true,
-		ActivityDisabled:   true,
-		WebActivityDisabled: true,
-		KeepaliveDisabled:  true,
-		GrowthDisabled:     true})
+	})
+	schedule.apply(sch)
 	rs.sch = sch
 
-	// 配置页后端（④）：LoadConfig 回显当前生效值（Live 快照），SaveConfig 合并落盘 + 热应用。
-	// configSaveMu 串行化保存（并发两次保存会在读-改-写与热应用之间互踩）。
+	// 内嵌面板和局域网共用同一份生效快照，保存和回显按同一把锁排序。
 	var configSaveMu sync.Mutex
 	loadCfg := func() (any, error) {
-		return mobileConfigForPanel(live), nil
+		configSaveMu.Lock()
+		defer configSaveMu.Unlock()
+		return mobileConfigForPanel(live, schedule), nil
 	}
 	saveCfg := func(raw []byte) ([]string, error) {
 		configSaveMu.Lock()
 		defer configSaveMu.Unlock()
-		return saveMobileConfig(raw, configPath, filepath.Join(base, "api_key.txt"), live)
+		return saveMobileConfig(raw, configPath, filepath.Join(base, "api_key.txt"), live, &schedule, sch)
 	}
 
 	// 会话粘性路由（v1.2.6）：同一会话尽量绑定同一账号，多轮对话不跳号。
@@ -708,6 +705,7 @@ func startLocked(base string) (*runningServer, error) {
 		LoadConfig:       loadCfg,
 		SaveConfig:       saveCfg,
 		AutoTasksEnabled: sch.GrowthEnabled,
+		MobileSchedule: true,
 		RescueToday:      server.RescueToday,
 		StickyCount:      sessRouter.Count,
 		ModelFallback:    func() map[string]string { return live.Load().ModelFallback },
@@ -747,9 +745,8 @@ func startLocked(base string) (*runningServer, error) {
 		defer recoverPanic("sch.Run")
 		sch.Run(schedCtx)
 	}()
-	// 上游默认间隔：余额刷新 5 分钟、补领清扫 15 分钟、额度窗口探针缺省开。
-	// 2026-12-06 用户定：手机端只保留余额刷新（选号需要）和额度窗口探针（限流需要）。
-	// 补领清扫（领积分）关掉——电脑端负责。
+	// 零间隔的清扫循环等待配置通知，第一次开启时也能唤醒。
+	rs.sweepDone = sch.StartTaskSweep(schedCtx, schedule.sweepInterval())
 	sch.StartBalanceRefresh(schedCtx, 5*time.Minute)
 	sch.StartModelWindowProbe(schedCtx)
 	// 2026-12-06：启动模型限流跟踪器（与上游 main.go:629 对应）
@@ -970,14 +967,12 @@ func loadMobileFeatures(base string) mobileFeatures {
 	return def
 }
 
-// mobileConfigForPanel 组装配置页回显对象：当前生效值（Live 快照），不是只读文件。
-// 前端按 CFG_MAP 填表；没写的字段留空，保存时跳过（不下发），所以只返回 api_key 与
-// features 是安全的。关键：features 必须回显当前值（否则复选框默认不勾，保存时
-// 会把没动过的开关误发成 false 关掉）。
-func mobileConfigForPanel(live *livecfg.Holder) map[string]any {
+// mobileConfigForPanel 回显当前生效的密钥、功能与手机排程。
+func mobileConfigForPanel(live *livecfg.Holder, schedule mobileSchedule) map[string]any {
 	snap := live.Load()
 	return map[string]any{
 		"api_key": snap.APIKey,
+		"schedule": schedule,
 		"features": map[string]any{
 			"tts_enabled":             snap.TTSEnabled,
 			"asr_enabled":             snap.ASREnabled,
@@ -992,20 +987,20 @@ func mobileConfigForPanel(live *livecfg.Holder) map[string]any {
 // → 校验 → 原子落盘 → api_key 同步写 api_key.txt（重启时 resolveAPIKey 只读它，不读
 // config.json；不同步下次启动会用回旧 key）→ 热应用到 Live（api_key 与 features 立即
 // 生效，无需重启）。返回需重启字段（手机端恒为空）。
-func saveMobileConfig(raw []byte, configPath, keyFile string, live *livecfg.Holder) ([]string, error) {
-	var incoming map[string]any
-	if err := json.Unmarshal(raw, &incoming); err != nil {
+func saveMobileConfig(raw []byte, configPath, keyFile string, live *livecfg.Holder, active *mobileSchedule, sch *scheduler.Scheduler) ([]string, error) {
+	incoming, err := decodeMobileConfig(raw)
+	if err != nil {
 		return nil, fmt.Errorf("parse submitted config: %w", err)
 	}
-	cur := map[string]any{}
-	if b, err := os.ReadFile(configPath); err == nil {
-		if err := json.Unmarshal(b, &cur); err != nil {
-			return nil, fmt.Errorf("parse current config: %w", err)
-		}
+	cur, err := readMobileConfig(configPath)
+	if err != nil {
+		return nil, fmt.Errorf("read current config: %w", err)
 	}
 	merged := mergeConfigMaps(cur, incoming)
-	// 校验：只认 api_key（字符串，非空——手机端监听 0.0.0.0 必须有密钥）与 features.*（布尔）；
-	// 其余键原样保留、不校验（手机端不用）。
+	next, _, err := prepareMobileSchedule(merged, false)
+	if err != nil {
+		return nil, err
+	}
 	if v, ok := merged["api_key"]; ok {
 		k, ok := v.(string)
 		if !ok {
@@ -1028,30 +1023,26 @@ func saveMobileConfig(raw []byte, configPath, keyFile string, live *livecfg.Hold
 			}
 		}
 	}
-	out, err := json.MarshalIndent(merged, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("marshal config: %w", err)
+	snap := live.Load()
+	oldKey := snap.APIKey
+	if k, ok := incoming["api_key"].(string); ok {
+		snap.APIKey = strings.TrimSpace(k)
 	}
-	if err := safefile.WriteKeep(configPath, out, 0o600); err != nil {
-		return nil, fmt.Errorf("write config: %w", err)
+	if snap.APIKey != oldKey {
+		if strings.TrimSpace(os.Getenv("WB2A_API_KEY")) != "" {
+			return nil, fmt.Errorf("访问密钥由启动环境设置")
+		}
+		if err := safefile.Write(keyFile, []byte(snap.APIKey+"\n"), 0o600); err != nil {
+			return nil, fmt.Errorf("write api_key.txt: %w", err)
+		}
 	}
-	// api_key 同步写 api_key.txt（重启时的唯一来源）。
-	// #10：写失败要返回错误，不能静默忽略——否则 config.json 已是新 key、
-	// api_key.txt 还是旧 key，重启后用回旧 key，面板显示与实际分叉。
-	// #12：原子写（先写 .tmp 再 rename），与 config.json 同款。
-	if v, ok := merged["api_key"]; ok {
-		if k, ok := v.(string); ok && strings.TrimSpace(k) != "" {
-			if err := safefile.WriteKeep(keyFile, []byte(strings.TrimSpace(k)+"\n"), 0o600); err != nil {
-				return nil, fmt.Errorf("write api_key.txt: %w", err)
+	if err := writeMobileConfig(configPath, merged); err != nil {
+		if snap.APIKey != oldKey {
+			if restoreErr := safefile.Write(keyFile, []byte(oldKey+"\n"), 0o600); restoreErr != nil {
+				return nil, fmt.Errorf("write config: %w; restore api_key.txt: %v", err, restoreErr)
 			}
 		}
-	}
-	// 热应用：从当前快照出发，只覆盖 api_key 与 features（缺失键保留现值）。
-	snap := live.Load()
-	if v, ok := merged["api_key"]; ok {
-		if k, ok := v.(string); ok {
-			snap.APIKey = strings.TrimSpace(k)
-		}
+		return nil, fmt.Errorf("write config: %w", err)
 	}
 	if v, ok := merged["features"]; ok {
 		if fm, ok := v.(map[string]any); ok {
@@ -1073,7 +1064,11 @@ func saveMobileConfig(raw []byte, configPath, keyFile string, live *livecfg.Hold
 		}
 	}
 	live.Store(snap)
-	log.Printf("[wb2api] 配置已保存并热生效（api_key 与 features 无需重启）")
+	if !reflect.DeepEqual(next, *active) {
+		next.apply(sch)
+		*active = next
+	}
+	log.Printf("[wb2api] 配置已保存并热生效")
 	return []string{}, nil
 }
 

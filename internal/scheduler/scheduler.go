@@ -26,6 +26,8 @@ import (
 // 任务开关用「禁用」命名而非「启用」：零值 Config 即各类任务都启用（hours 回落默认），
 // 与引入开关前的行为逐字一致（老调用方/老测试无需改动）。
 type Config struct {
+	// MobileSchedule uses observed account activity and travels with existing pets.
+	MobileSchedule bool
 	Pool         *pool.Pool
 	Upstream     *upstream.Client
 	CheckinHours []int // 默认 [9, 21]
@@ -395,7 +397,7 @@ func (s *Scheduler) enabledSlots(now time.Time) []plannedSlot {
 	specs := []spec{
 		{s.cfg.CheckinDisabled, s.cfg.CheckinHours, taskCheckin},
 		{s.cfg.TravelDisabled, s.cfg.TravelHours, taskTravel},
-		{s.cfg.ActivityDisabled, s.cfg.ActivityHours, taskActivity},
+		{s.cfg.ActivityDisabled && (!s.cfg.MobileSchedule || s.cfg.WebActivityDisabled), s.cfg.ActivityHours, taskActivity},
 		{s.cfg.KeepaliveDisabled, s.cfg.KeepaliveHours, taskKeepalive},
 		{s.cfg.GrowthDisabled, s.cfg.GrowthHours, taskGrowth},
 	}
@@ -740,6 +742,10 @@ func (s *Scheduler) RunActivityNow() {
 
 // runActivity 活跃上报遍历，随 ctx 取消立即退出。
 func (s *Scheduler) runActivity(ctx context.Context, spread bool) {
+	if s.cfg.MobileSchedule {
+		s.inspectMobileActivity(ctx)
+		return
+	}
 	plan := s.spreadPlan(taskActivity, spread, cst.Now())
 	first := true
 	includeDisabled := s.includeDisabledInTasks()

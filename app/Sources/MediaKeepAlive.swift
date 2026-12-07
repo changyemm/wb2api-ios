@@ -17,6 +17,7 @@ final class MediaKeepAlive: NSObject, AVAudioPlayerDelegate {
     private var sessionActive = false
     private var interrupted = false
     private var pipClosed = false
+    private var userRequestedPiP = false
 
     init(onState: @escaping (String, String) -> Void, onAudioInterrupted: @escaping () -> Void) {
         self.onState = onState
@@ -32,7 +33,9 @@ final class MediaKeepAlive: NSObject, AVAudioPlayerDelegate {
     }
 
     func attach(to view: UIView) {
+        let replacingHost = host !== view
         host = view
+        if replacingHost { video?.stop() }
         startPiPIfNeeded()
     }
 
@@ -48,9 +51,10 @@ final class MediaKeepAlive: NSObject, AVAudioPlayerDelegate {
         }
     }
 
-    func setPiPEnabled(_ enabled: Bool) {
+    func setPiPEnabled(_ enabled: Bool, userInitiated: Bool = false) {
         pipEnabled = enabled
         pipClosed = false
+        userRequestedPiP = enabled && userInitiated
         if enabled {
             startPiPIfNeeded()
         } else {
@@ -64,7 +68,10 @@ final class MediaKeepAlive: NSObject, AVAudioPlayerDelegate {
         interrupted = false
         startAudioIfNeeded()
         startPiPIfNeeded()
+        video?.updatePlayback()
     }
+
+    func background() { video?.updatePlayback() }
 
     func refreshAudio() {
         startAudioIfNeeded()
@@ -143,7 +150,7 @@ final class MediaKeepAlive: NSObject, AVAudioPlayerDelegate {
             onState("pip", "失败（设备不支持画中画）")
             return
         }
-        guard let host, host.window != nil, UIApplication.shared.applicationState == .active else {
+        guard let host, host.window?.windowScene?.activationState == .foregroundActive else {
             onState("pip", "等待前台面板")
             return
         }
@@ -160,12 +167,17 @@ final class MediaKeepAlive: NSObject, AVAudioPlayerDelegate {
             self.releaseUnusedSession()
             self.pipClosed = !requestedStop
             if self.pipEnabled {
-                self.onState("pip", result)
-                if requestedStop { self.startPiPIfNeeded() }
+                if requestedStop {
+                    if !self.interrupted { self.startPiPIfNeeded() }
+                } else {
+                    self.onState("pip", result)
+                }
             }
         })
         video = run
-        run.begin(in: host)
+        let startNow = userRequestedPiP
+        userRequestedPiP = false
+        run.begin(in: host, userInitiated: startNow)
     }
 
     // Audio session notifications can be posted off the main thread.

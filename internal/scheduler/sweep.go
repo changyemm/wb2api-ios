@@ -25,16 +25,14 @@ func (s *Scheduler) RunTaskSweepNow() {
 }
 
 // StartTaskSweep 后台周期补领清扫（独立 ticker goroutine，ctx 取消即停）。
-// interval<=0 不启动（schedule.task_sweep_enabled=false 时 main 不调用即可）。
-// 运行期可用 SetTaskSweepInterval 热改间隔（下一轮生效）。
-func (s *Scheduler) StartTaskSweep(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		return
-	}
+// interval<=0 时休眠，SetTaskSweepInterval 唤醒同一个循环。每个 Scheduler 启动一次。
+func (s *Scheduler) StartTaskSweep(ctx context.Context, interval time.Duration) <-chan struct{} {
 	s.sweepInterval.Store(int64(interval))
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		var logged time.Duration
-		for {
+		for ctx.Err() == nil {
 			cur := time.Duration(s.sweepInterval.Load())
 			// 人味化抖动：间隔在 ±frac×interval 内偏移（每轮重取），不再精确固定间隔
 			// 打卡。基准间隔不变（热改/暂停语义不受影响）。见 humanize.go。
@@ -63,10 +61,13 @@ func (s *Scheduler) StartTaskSweep(ctx context.Context, interval time.Duration) 
 			case <-s.rearmSweep:
 				timer.Stop() // 间隔已变：立刻按新值重算
 			case <-timer.C:
-				s.RunTaskSweepNow()
+				if ctx.Err() == nil && s.sweepInterval.Load() == int64(cur) {
+					s.RunTaskSweepNow()
+				}
 			}
 		}
 	}()
+	return done
 }
 
 // SetTaskSweepInterval 热改补领清扫间隔；<=0 表示暂停循环（面板关闭该开关时）。
@@ -74,6 +75,7 @@ func (s *Scheduler) SetTaskSweepInterval(d time.Duration) {
 	if d < 0 {
 		d = 0
 	}
-	s.sweepInterval.Store(int64(d))
-	poke(s.rearmSweep)
+	if s.sweepInterval.Swap(int64(d)) != int64(d) {
+		poke(s.rearmSweep)
+	}
 }

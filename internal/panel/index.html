@@ -44,6 +44,7 @@
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 [hidden] { display: none !important; }
+#cfgForm[data-mobile-schedule="true"] .desktop-schedule-only { display: none; }
 html, body { height: 100%; }
 body {
   background: var(--bg); color: var(--ink); font: 14px/1.55 var(--sans);
@@ -1786,6 +1787,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <div class="box">
           <header><h3>定时任务</h3></header>
           <div class="pad">
+            <p id="mobileScheduleNote" class="hint" hidden>手机定时任务默认关闭。修改后点「保存配置」，后续排程立即按新设置执行。余额每 5 分钟刷新，额度窗口探针已开启。旅行仅处理已领养的宠物。活跃上报、国际版网页活跃和成长任务在此版本中暂不可用。</p>
             <div class="grid2">
               <div>
                 <div class="switch"><span class="lb">自动签到</span>
@@ -1815,12 +1817,12 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
               <div>
                 <div class="switch"><span class="lb">活跃上报</span>
                   <input type="checkbox" name="activity_enabled"></div>
-                <label class="fld"><span class="lb">上报时点（小时，逗号分隔）</span>
+                <label class="fld desktop-schedule-only"><span class="lb">上报时点（小时，逗号分隔）</span>
                   <input name="activity_hours" placeholder="10">
                   <span class="hint">点亮连登 + 解锁领养前置</span></label>
                 <div class="switch"><span class="lb">国际版网页会话腿</span>
                   <input type="checkbox" name="web_activity_enabled">
-                  <span class="hint">默认关：每日 30 积分靠上报即到账，网页会话非必需</span></div>
+                  <span class="hint desktop-schedule-only">默认关：每日 30 积分靠上报即到账，网页会话非必需</span></div>
               </div>
             </div>
             <div class="hr"></div>
@@ -1828,10 +1830,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
               <div>
                 <div class="switch"><span class="lb">成长任务队列</span>
                   <input type="checkbox" name="growth_enabled"></div>
-                <label class="fld"><span class="lb">执行时点（小时，逗号分隔）</span>
+                <label class="fld desktop-schedule-only"><span class="lb">执行时点（小时，逗号分隔）</span>
                   <input name="growth_hours" placeholder="11">
                   <span class="hint">开关同时控制新增国区账号和每日后台执行。每日到点推进未完成项，建议设在零点后。</span></label>
-                <label class="fld"><span class="lb">账号间并发</span>
+                <label class="fld desktop-schedule-only"><span class="lb">账号间并发</span>
                   <input name="growth_concurrency" type="number" min="1" max="4" placeholder="1">
                   <span class="hint">1-4；调高更快，上游风控暴露面更大</span></label>
               </div>
@@ -1851,7 +1853,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                 <input name="task_sweep_minutes" type="number" min="1" placeholder="15"></label>
             </div>
             <div class="hr"></div>
-            <div class="grid2">
+            <div class="grid2 desktop-schedule-only">
               <label class="fld"><span class="lb">账号摊开窗口（分钟）</span>
                 <input name="account_spread_minutes" type="number" min="0" max="1440" placeholder="0">
                 <span class="hint">0 = 关闭（同一秒打全池）。&gt;0 时签到 / 旅行 / 活跃上报 / 保活把账号错开在窗口内各自的时刻。手动触发不受影响。窗口应小于相邻时点间隔。</span></label>
@@ -1859,7 +1861,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                 <input name="account_spread_min_gap_seconds" type="number" min="0" max="3600" placeholder="0">
                 <span class="hint">0 = 只做随机。两个账号撞在同一时段时把后者推开；账号数 × 该值接近窗口时末尾会挤在一起。</span></label>
             </div>
-            <div class="grid3">
+            <div class="grid3 desktop-schedule-only">
               <label class="fld"><span class="lb">刷新抖动（‰）</span>
                 <input name="balance_refresh_jitter_permill" type="number" min="0" max="500" placeholder="0">
                 <span class="hint">0 = 关闭。余额刷新间隔按 ±该比例随机偏移：5 分钟 + 200 即实际 3–7 分钟。</span></label>
@@ -1871,9 +1873,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                 <span class="hint">0 = 不限（补到卡用光）。&gt;0 时每轮连登管家最多用这么多张，剩下的漏签下一轮继续——补签会改账号历史，保守部署可设 1。</span></label>
             </div>
             <div class="hr"></div>
-            <div class="switch"><span class="lb">保号任务覆盖已禁用账号</span>
+            <div class="switch desktop-schedule-only"><span class="lb">保号任务覆盖已禁用账号</span>
               <input type="checkbox" name="include_disabled_in_tasks"></div>
-            <div class="hint">禁用只关选号：打开后已禁用的账号仍会签到 / 活跃上报 / 保活 / 刷新余额（依旧不参与选号）。适合「一次只放开一个账号、用禁用做流量开关」的轮换养号用法，默认关闭。<br>若只想让<b>单个</b>账号临时退出选号但保留保号，直接用账号行的「<b>暂停选号</b>」按钮（账号级，无需打开本开关）。</div>
+            <div class="hint desktop-schedule-only">禁用只关选号：打开后已禁用的账号仍会签到 / 活跃上报 / 保活 / 刷新余额（依旧不参与选号）。适合「一次只放开一个账号、用禁用做流量开关」的轮换养号用法，默认关闭。<br>若只想让<b>单个</b>账号临时退出选号但保留保号，直接用账号行的「<b>暂停选号</b>」按钮（账号级，无需打开本开关）。</div>
           </div>
         </div>
 

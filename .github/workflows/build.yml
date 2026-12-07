@@ -3,6 +3,7 @@ name: WB2API standalone IPA
 on:
   push:
     branches: [standalone-app]
+    tags: ['v*']
   pull_request:
     branches: [standalone-app]
   workflow_dispatch:
@@ -18,18 +19,37 @@ jobs:
   gateway:
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    outputs:
+      version: ${{ steps.version.outputs.value }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+      - name: Resolve the panel version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="$GITHUB_REF_NAME"
+            if ! [[ "$tag" =~ ^v[0-9]{4}\.([1-9]|1[0-2])\.([1-9]|[12][0-9]|3[01])\.([0-9]|1[0-9]|2[0-3])[0-5][0-9]$ ]]; then
+              echo "::error::Expected a Shanghai timestamp tag such as v2026.9.26.711"
+              exit 1
+            fi
+            version="${tag#v}"
+          else
+            version="$(TZ=Asia/Shanghai date +%Y.%-m.%-d.%-H%M)"
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
       - name: Check Go packages
         run: |
           go vet ./cmd/carchive
           go test ./...
       - name: Exercise the C API and local HTTP authentication
+        env:
+          WB_BUILD_VERSION: ${{ steps.version.outputs.value }}
         run: |
-          CGO_ENABLED=1 go build -buildmode=c-shared -o "$RUNNER_TEMP/libwb2api.so" ./cmd/carchive
+          CGO_ENABLED=1 go build -ldflags="-X main.appVersion=$WB_BUILD_VERSION" \
+            -buildmode=c-shared -o "$RUNNER_TEMP/libwb2api.so" ./cmd/carchive
           python3 app/ci/smoke.py "$RUNNER_TEMP/libwb2api.so"
 
   ipa:
@@ -53,6 +73,8 @@ jobs:
           xcodegen --version
 
       - name: Build the arm64 iOS Go archive and bridging declarations
+        env:
+          WB_BUILD_VERSION: ${{ needs.gateway.outputs.version }}
         run: |
           mkdir -p app/Generated
           export IPHONEOS_DEPLOYMENT_TARGET=16.0
@@ -64,9 +86,8 @@ jobs:
           exec "$APP_IOS_CLANG" -target "arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET" -isysroot "$APP_IOS_SDK" "$@"
           WRAPPER
           chmod +x "$CC"
-          version="$(TZ=Asia/Shanghai date +%Y.%-m.%-d.%-H%M)"
           CGO_ENABLED=1 GOOS=ios GOARCH=arm64 go build -trimpath \
-            -ldflags="-s -w -X main.appVersion=$version" \
+            -ldflags="-s -w -X main.appVersion=$WB_BUILD_VERSION" \
             -buildmode=c-archive -o app/Generated/libwb2api.a ./cmd/carchive
 
       - name: Generate the project and link the unsigned device app
@@ -95,6 +116,10 @@ jobs:
           fi
           xcrun lipo "$product/WB2API" -verify_arch arm64
           xcrun vtool -show-build "$product/WB2API" | grep -E 'platform IOS$'
+          xcrun nm -gU "$product/WB2API" > "$RUNNER_TEMP/exports.txt"
+          for symbol in WBStart WBStop WBJSON WBFree WBAPIKey WBKeyPersistWarning; do
+            grep -Eq "[[:space:]]_${symbol}$" "$RUNNER_TEMP/exports.txt"
+          done
           python3 - <<'PY'
           import plistlib
           from pathlib import Path
@@ -119,3 +144,26 @@ jobs:
           path: WB2API-unsigned.ipa
           archive: false
           if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: ipa
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: WB2API-unsigned.ipa
+          skip-decompress: true
+      - name: Attach the verified IPA to its timestamp release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" WB2API-unsigned.ipa --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "$GITHUB_REF_NAME" --notes "WB2API 独立 App 未签名安装包。"
+          elif ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets \
+               --jq '.assets[].name' | grep -Fxq WB2API-unsigned.ipa; then
+            gh release upload "$GITHUB_REF_NAME" WB2API-unsigned.ipa --repo "$GITHUB_REPOSITORY"
+          fi

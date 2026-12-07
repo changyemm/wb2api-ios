@@ -27,6 +27,7 @@ func (p *Panel) getConfig(w http.ResponseWriter, r *http.Request) {
 		"ok":                         true,
 		"path":                       p.cfg.ConfigPath,
 		"config":                     cfg,
+		"mobile_schedule":            p.cfg.MobileSchedule,
 		"api_key_env_managed":        os.Getenv("WB2A_API_KEY") != "",
 		"environment_managed_fields": configManagedFields(cfg),
 	})

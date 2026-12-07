@@ -108,6 +108,10 @@ func (s *Scheduler) travelOne(a *auth.Auth) {
 		return
 	}
 	if buddy == nil {
+		if s.cfg.MobileSchedule {
+			log.Printf("travel %s: 尚未领养，跳过", logfmt.Label(a.UID, a.Nickname))
+			return
+		}
 		s.travelAdopt(a)
 		return
 	}

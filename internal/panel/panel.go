@@ -41,6 +41,8 @@ import (
 
 // Config 面板依赖（main 装配注入）。
 type Config struct {
+	// MobileSchedule selects the phone settings form and progress-based automatic jobs.
+	MobileSchedule bool
 	Pool      *pool.Pool
 	ProxyPool *proxypool.Manager
 	Upstream  *upstream.Client

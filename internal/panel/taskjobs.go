@@ -265,6 +265,9 @@ func (p *Panel) StartAccountTaskJob(uid, trigger string) (TaskJob, bool, error) 
 		Results:     []map[string]any{},
 		Message:     "任务已排队",
 	}
+	if p.cfg.MobileSchedule && trigger != "manual" {
+		job.Total = 1 // one server-side progress check for this account
+	}
 	previous, hadPrevious := m.jobs[uid]
 	m.jobs[uid] = job
 	m.active[uid] = job.ID
@@ -486,6 +489,23 @@ func (m *taskJobManager) run(uid, jobID string, a *auth.Auth) {
 	}
 	m.mu.Unlock()
 
+	if m.panel.cfg.MobileSchedule && job.Trigger != "manual" {
+		if !m.panel.cfg.AutoTasksEnabled() {
+			m.finish(uid, jobID, "interrupted", "成长任务已关闭")
+			return
+		}
+		accepted, claimed, err := m.panel.sweepAccount(a)
+		message := fmt.Sprintf("已接受 %d 项，已领取 %d 项", accepted, claimed)
+		if err != nil {
+			m.finish(uid, jobID, "error", message + "；" + err.Error())
+			return
+		}
+		const code = "服务端进度核对"
+		m.observe(uid, jobID, autoTaskRunEvent{Kind: "result", TaskCode: code, Completed: true,
+			Result: map[string]any{"task_code": code, "status": "done", "message": message}})
+		m.finish(uid, jobID, "finished", message)
+		return
+	}
 	jobCtx, cancelJob := context.WithCancel(m.ctx)
 	defer cancelJob()
 	stopReason := ""

@@ -45,7 +45,10 @@ final class BackgroundKeepAliveManager {
         scheduled.foreground()
     }
 
-    func background() { scheduled.background() }
+    func background() {
+        media.background()
+        scheduled.background()
+    }
 
     private func update(_ name: String, _ status: String) {
         guard let leg = Leg(rawValue: name), statuses[leg] != status else { return }
@@ -59,7 +62,7 @@ final class BackgroundKeepAliveManager {
         defaults.set(value, forKey: leg.preference)
         switch leg {
         case .audio: media.setAudioEnabled(mediaActive && value)
-        case .pip: media.setPiPEnabled(mediaActive && value)
+        case .pip: media.setPiPEnabled(mediaActive && value, userInitiated: true)
         case .refresh: scheduled.setRefreshEnabled(value)
         case .continued: scheduled.setContinuedEnabled(value, userInitiated: true)
         }

@@ -6,6 +6,7 @@
 package panel
 
 import (
+	"errors"
 	"fmt"
 	"log"
 
@@ -59,14 +60,17 @@ func (p *Panel) sweepAccount(a *auth.Auth) (accepted, claimed int, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
+	var partial error
 	mp, mpErr := p.cfg.Upstream.ListTasksMP(a)
 	if mpErr != nil {
+		partial = mpErr
 		log.Printf("WARN: 补领清扫 %s mp 列表: %v", label, mpErr)
 	}
 
 	// 端标记不同，两种口径分开提交（缺 mp 头 accept 返回 task not found）。
 	if codes := acceptPendingCodes(tasks); len(codes) > 0 {
 		if err := p.cfg.Upstream.AcceptTasks(a, codes); err != nil {
+			partial = errors.Join(partial, err)
 			log.Printf("WARN: 补领清扫 %s 接受: %v", label, err)
 		} else {
 			accepted += len(codes)
@@ -74,6 +78,7 @@ func (p *Panel) sweepAccount(a *auth.Auth) (accepted, claimed int, err error) {
 	}
 	if codes := acceptPendingCodes(mp); len(codes) > 0 {
 		if err := p.cfg.Upstream.AcceptTasksMP(a, codes); err != nil {
+			partial = errors.Join(partial, err)
 			log.Printf("WARN: 补领清扫 %s 接受(mp): %v", label, err)
 		} else {
 			accepted += len(codes)
@@ -106,12 +111,13 @@ func (p *Panel) sweepAccount(a *auth.Auth) (accepted, claimed int, err error) {
 			_, _, cerr = p.cfg.Upstream.ClaimReward(a, t.TaskCode)
 		}
 		if cerr != nil {
+			partial = errors.Join(partial, cerr)
 			log.Printf("WARN: 补领 %s %s: %v", label, t.TaskCode, cerr)
 			continue
 		}
 		claimed++
 	}
-	return accepted, claimed, nil
+	return accepted, claimed, partial
 }
 
 // acceptPendingCodes 待接受的任务码：未领、未达标、未锁定、状态还不是 accepted/completed。
