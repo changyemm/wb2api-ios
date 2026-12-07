@@ -265,7 +265,10 @@ private final class LivePictureInPicture: NSObject, AVPictureInPictureController
         self.finished = finished
     }
 
-    func begin(in host: UIView) {
+    private var userInitiated = false
+
+    func begin(in host: UIView, userInitiated: Bool) {
+        self.userInitiated = userInitiated
         preview.isUserInteractionEnabled = false
         preview.translatesAutoresizingMaskIntoConstraints = false
         host.addSubview(preview)
@@ -292,6 +295,13 @@ private final class LivePictureInPicture: NSObject, AVPictureInPictureController
 
     @objc private func updateFrame(_ timer: Timer) { tick() }
 
+    /// 前台恢复/切后台时调用：重置起窗期限并立即重试一次（修复切回前台后 PiP 不再尝试的问题）。
+    func updatePlayback() {
+        guard controller != nil, !stopping else { return }
+        startDeadline = CACurrentMediaTime() + 15
+        tick()
+    }
+
     private func tick() {
         guard let controller, !stopping else { return }
         let layer = preview.displayLayer
@@ -309,7 +319,7 @@ private final class LivePictureInPicture: NSObject, AVPictureInPictureController
         guard !didStart, !controller.isPictureInPictureActive else { return }
         if CACurrentMediaTime() >= startDeadline {
             end("失败（系统未启动画中画，请在前台重新打开开关）")
-        } else if !starting && controller.isPictureInPicturePossible && UIApplication.shared.applicationState == .active {
+        } else if !starting && userInitiated && controller.isPictureInPicturePossible && UIApplication.shared.applicationState == .active {
             starting = true
             controller.startPictureInPicture()
         }
