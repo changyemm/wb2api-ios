@@ -546,7 +546,8 @@ func startLocked(base string) (*runningServer, error) {
 			ModelQuotaSkipPercent float64 `json:"model_quota_skip_percent"`
 		} `json:"pool"`
 	}
-	_ = json.Unmarshal(mustReadFile(configPath), &bootCfg)
+	bootJSON, _ := safefile.Read(configPath, nil)
+	_ = json.Unmarshal(bootJSON, &bootCfg)
 
 	p := pool.New(filepath.Join(dataDir, "state.json"))
 	p.SetStore(store)
@@ -574,7 +575,7 @@ func startLocked(base string) (*runningServer, error) {
 	rs.up = up
 
 	// v1.1：features 默认全开；<baseDir>/config.json 的 features 节可逐项覆盖（缺省即开）。
-	feats := loadMobileFeatures(base)
+	feats := mobileFeaturesFromJSON(bootJSON)
 	log.Printf("[wb2api] features: tts=%v asr=%v embeddings=%v watermark_strip=%v 3d=%v",
 		feats.TTSEnabled, feats.ASREnabled, feats.EmbeddingsEnabled, feats.WatermarkStripEnabled, feats.ThreeDEnabled)
 	// 3D 凭证来源常驻（与上游默认 three_d_auto_token=true 一致）：用账号自己的 access token
@@ -723,7 +724,6 @@ func startLocked(base string) (*runningServer, error) {
 
 	// #B：把面板的任务执行器注入调度器（上游 main.go:545-546）。
 	sch.SetGrowthRunner(pn.RunGrowthQueueNow)
-	sch.SetSweepRunner(pn.RunTaskSweepNow)
 	sch.SetJitter(0, 0)
 	sch.SetMakeupCardsPerRound(0)
 
@@ -731,6 +731,7 @@ func startLocked(base string) (*runningServer, error) {
 	// 重启后自动恢复未完成作业；不接的话任务中心按钮直接 503。
 	schedCtx, schedCancel := context.WithCancel(context.Background())
 	rs.schedCancel = schedCancel
+	sch.SetSweepRunner(func() (int, string) { return pn.RunTaskSweep(schedCtx) })
 	if err := pn.StartTaskJobs(schedCtx, filepath.Join(dataDir, "task-jobs.json")); err != nil {
 		rollback()
 		return nil, &startError{code: -2, err: fmt.Errorf("task jobs: %w", err)}
@@ -927,12 +928,11 @@ type mobileFeatures struct {
 	ThreeDEnabled         bool
 }
 
-// loadMobileFeatures 读 <baseDir>/config.json 的 features 节（上游 config.json 同款键名）。
+// mobileFeaturesFromJSON 从启动配置读取 features 节。
 // 文件不存在、解析失败或某键缺省时，该项默认开；绝不因配置文件问题导致启动失败。
-func loadMobileFeatures(base string) mobileFeatures {
+func mobileFeaturesFromJSON(raw []byte) mobileFeatures {
 	def := mobileFeatures{TTSEnabled: true, ASREnabled: true, EmbeddingsEnabled: true, WatermarkStripEnabled: true, ThreeDEnabled: true}
-	raw, err := os.ReadFile(filepath.Join(base, "config.json"))
-	if err != nil {
+	if len(raw) == 0 {
 		return def
 	}
 	var cfg struct {
@@ -1242,11 +1242,6 @@ func newModelLimitsTracker(p *pool.Pool, up *upstream.Client, rec *usage.Recorde
 		},
 		Logf: log.Printf,
 	})
-}
-
-func mustReadFile(path string) []byte {
-	b, _ := os.ReadFile(path)
-	return b
 }
 
 func main() {}

@@ -6,6 +6,7 @@ package scheduler
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -73,4 +74,27 @@ func TestWaitSlotCancel(t *testing.T) {
 	if time.Since(start) > 500*time.Millisecond {
 		t.Errorf("取消响应过慢：%v", time.Since(start))
 	}
+}
+
+func TestStartupReconfigureDuringGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		s := New(Config{
+			CheckinDisabled: true, TravelDisabled: true, ActivityDisabled: true, KeepaliveDisabled: true,
+			GrowthHours: []int{0}, GrowthRunner: func() (int, string) { calls++; return 0, "" },
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go s.Run(ctx)
+		synctest.Wait()
+		s.Reconfigure(ScheduleParams{
+			CheckinDisabled: true, TravelDisabled: true, ActivityDisabled: true,
+			KeepaliveDisabled: true, GrowthDisabled: true,
+		})
+		time.Sleep(wakeupGraceDelay + time.Second)
+		synctest.Wait()
+		if calls != 0 {
+			t.Fatal("disabling growth during startup still dispatched a stale job")
+		}
+	})
 }

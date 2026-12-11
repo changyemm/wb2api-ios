@@ -249,10 +249,13 @@ private final class LivePictureInPicture: NSObject, AVPictureInPictureController
     private let preview = LiveVideoView()
     private var controller: AVPictureInPictureController?
     private var frameTimer: Timer?
-    private var startDeadline = 0.0
+    // Only a foreground button press has a deadline. Inline playback may wait
+    // indefinitely for the user to leave the app.
+    private var startDeadline: CFTimeInterval?
     private var starting = false
     private var didStart = false
     private var stopping = false
+    private var restoringInline = false
     private var paused = false
     private let clock: DateFormatter = {
         let clock = DateFormatter()
@@ -265,10 +268,7 @@ private final class LivePictureInPicture: NSObject, AVPictureInPictureController
         self.finished = finished
     }
 
-    private var userInitiated = false
-
     func begin(in host: UIView, userInitiated: Bool) {
-        self.userInitiated = userInitiated
         preview.isUserInteractionEnabled = false
         preview.translatesAutoresizingMaskIntoConstraints = false
         host.addSubview(preview)
@@ -283,10 +283,11 @@ private final class LivePictureInPicture: NSObject, AVPictureInPictureController
                                                                playbackDelegate: self)
         let pip = AVPictureInPictureController(contentSource: source)
         pip.delegate = self
+        pip.canStartPictureInPictureAutomaticallyFromInline = true
         pip.requiresLinearPlayback = true
         controller = pip
-        startDeadline = CACurrentMediaTime() + 15
-        status("等待系统开启画中画")
+        if userInitiated { startDeadline = CACurrentMediaTime() + 15 }
+        status(userInitiated ? "等待系统开启画中画" : "内嵌播放中，切到后台时可进入画中画")
         let timer = Timer(timeInterval: 1, target: self, selector: #selector(updateFrame(_:)), userInfo: nil, repeats: true)
         frameTimer = timer
         RunLoop.main.add(timer, forMode: .common)
@@ -295,16 +296,16 @@ private final class LivePictureInPicture: NSObject, AVPictureInPictureController
 
     @objc private func updateFrame(_ timer: Timer) { tick() }
 
-    /// 前台恢复/切后台时调用：重置起窗期限并立即重试一次（修复切回前台后 PiP 不再尝试的问题）。
     func updatePlayback() {
         guard controller != nil, !stopping else { return }
-        startDeadline = CACurrentMediaTime() + 15
+        if startDeadline != nil { startDeadline = CACurrentMediaTime() + 15 }
         tick()
     }
 
     private func tick() {
         guard let controller, !stopping else { return }
         let layer = preview.displayLayer
+        if layer.requiresFlushToResumeDecoding { layer.flush() }
         if layer.status == .failed {
             end("失败（\(layer.error?.localizedDescription ?? "视频渲染失败")）")
             return
@@ -316,10 +317,11 @@ private final class LivePictureInPicture: NSObject, AVPictureInPictureController
             }
             layer.enqueue(sample)
         }
-        guard !didStart, !controller.isPictureInPictureActive else { return }
+        guard let startDeadline, !didStart, !controller.isPictureInPictureActive,
+              UIApplication.shared.applicationState == .active else { return }
         if CACurrentMediaTime() >= startDeadline {
             end("失败（系统未启动画中画，请在前台重新打开开关）")
-        } else if !starting && userInitiated && controller.isPictureInPicturePossible && UIApplication.shared.applicationState == .active {
+        } else if !starting && controller.isPictureInPicturePossible {
             starting = true
             controller.startPictureInPicture()
         }
@@ -328,6 +330,7 @@ private final class LivePictureInPicture: NSObject, AVPictureInPictureController
     func stop() {
         guard let controller, !stopping else { return }
         stopping = true
+        controller.canStartPictureInPictureAutomaticallyFromInline = false
         frameTimer?.invalidate()
         if controller.isPictureInPictureActive || starting {
             controller.stopPictureInPicture()
@@ -393,9 +396,16 @@ private final class LivePictureInPicture: NSObject, AVPictureInPictureController
         return sample
     }
 
+    func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        guard controller === self.controller else { return }
+        starting = true
+    }
+
     func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        guard controller === self.controller else { return }
         starting = false
         didStart = true
+        startDeadline = nil
         if stopping { controller.stopPictureInPicture() }
         else { status(paused ? "已停止（画中画已暂停）" : "运行中") }
     }
@@ -406,14 +416,30 @@ private final class LivePictureInPicture: NSObject, AVPictureInPictureController
         end(stopping ? "已停止" : "失败（\(error.localizedDescription)）")
     }
 
+    func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        restoringInline = controller === self.controller && !stopping && preview.window != nil
+        completionHandler(restoringInline)
+    }
+
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        guard controller === self.controller else { return }
+        if restoringInline && !stopping {
+            restoringInline = false
+            didStart = false
+            starting = false
+            status(paused ? "内嵌播放已暂停" : "内嵌播放中，切到后台时可进入画中画")
+            tick()
+            return
+        }
         end(stopping ? "已停止" : "已停止（画中画已关闭，可重新打开开关）")
     }
 
     func pictureInPictureController(_ controller: AVPictureInPictureController, setPlaying playing: Bool) {
+        guard controller === self.controller, !stopping else { return }
         paused = !playing
         controller.invalidatePlaybackState()
-        if controller.isPictureInPictureActive && !stopping {
+        if controller.isPictureInPictureActive {
             status(playing ? "运行中" : "已停止（画中画已暂停）")
         }
     }

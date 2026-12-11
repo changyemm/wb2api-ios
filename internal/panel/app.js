@@ -2092,6 +2092,9 @@ const CFG_MAP = {
  * 该字段（以及提示文案"留空 = 不鉴权"与现状不符的问题）单独处理。
  */
 const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'cn_chat_base', 'cn_billing_base', 'global_chat_base', 'global_billing_base']);
+const loadedMobileValues = new WeakMap();
+
+function formValue(el) { return el.type === 'checkbox' ? el.checked : el.value; }
 
 function dig(obj, path) { return path.reduce((o, k) => (o == null ? undefined : o[k]), obj); }
 function put(obj, path, val) {
@@ -2106,18 +2109,25 @@ async function loadConfig() {
     cfgLoaded = d.config;
     $('cfgPath').textContent = d.path || '';
     const f = $('cfgForm');
+    const mobile = !!d.mobile_schedule;
+    f.dataset.mobileSchedule = String(mobile);
+    $('mobileScheduleNote').hidden = !mobile;
     const managed = d.environment_managed_fields || [];
     for (const [name, path] of Object.entries(CFG_MAP)) {
       const el = f.elements[name];
       if (!el) continue;
-      el.disabled = managed.includes(path.join('.'));
-      el.title = el.disabled ? '此项由启动环境变量设置，请在部署配置中修改。' : '';
       const v = dig(cfgLoaded, path);
+      const fixed = mobile && (name === 'balance_refresh_enabled' || name === 'balance_refresh_minutes');
+      const unavailable = mobile && path[0] === 'schedule' && v === undefined;
+      el.disabled = fixed || unavailable || managed.includes(path.join('.'));
+      el.title = fixed ? '手机端固定每 5 分钟刷新余额' : unavailable ? '手机端暂不支持此项' :
+        el.disabled ? '此项由启动环境变量设置，请在部署配置中修改。' : '';
       if (el.type === 'checkbox') el.checked = !!v;
       else if (Array.isArray(v)) el.value = v.join(', ');
       // 按模型覆盖档位（对象）：回显成「模型=档位」多行文本，与 textarea 输入同形。
       else if (v && typeof v === 'object') el.value = Object.entries(v).map(([k, x]) => k + '=' + x).join('\n');
       else el.value = v == null ? '' : v;
+      if (mobile) loadedMobileValues.set(el, formValue(el));
     }
     markDurationFields(); // 回填后重置校验态（清掉残留红框；现值来自后端必然合法）
     // 思考档位策略是「三选一单选组」（客户端优先 / 网关优先·只档位 / 网关优先·档位+开关），
@@ -2131,6 +2141,7 @@ async function loadConfig() {
     $('cfgKey').title = d.api_key_env_managed ? '访问密钥由启动环境变量设置，请在部署配置中修改。' : '';
     $('cfgNote').textContent = managed.length ? '由启动环境管理：' + managed.join('、') : '';
     refreshEffortDowngradeNote(); // 回填后按当前值算一次降级提示
+    $('btnCfgSave').disabled = false;
   } catch (e) { toast('读取配置失败：' + e.message, 'err'); }
 }
 
@@ -2176,9 +2187,11 @@ function thinkingModeOf(t) {
 
 function collectConfig() {
   const f = $('cfgForm'), out = {};
+  const mobile = f.dataset?.mobileSchedule === 'true';
   for (const [name, path] of Object.entries(CFG_MAP)) {
     const el = f.elements[name];
     if (!el) continue;
+    if (mobile && (el.disabled || loadedMobileValues.get(el) === formValue(el))) continue;
     let v;
     if (el.type === 'checkbox') v = el.checked;
     else if (el.type === 'number') { v = el.value.trim() === '' ? undefined : Number(el.value); }
@@ -2202,6 +2215,7 @@ function collectConfig() {
   // 老测试桩没有 querySelector（只铺 elements），缺省按客户端优先回填。
   const modeEl = typeof f.querySelector === 'function' ? f.querySelector('input[name="thinking_mode"]:checked') : null;
   const mode = modeEl ? modeEl.value : 'client';
+  if (mobile && mode === thinkingModeOf(cfgLoaded.thinking)) return out;
   put(out, ['thinking', 'client_priority'], mode === 'client');
   put(out, ['thinking', 'override_scope'], mode === 'all' ? 'all' : 'level');
   return out;

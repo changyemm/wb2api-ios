@@ -1,7 +1,9 @@
 package panel
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -257,5 +259,26 @@ func TestTaskSweepSkipsBusyAccount(t *testing.T) {
 	p.unlockAccount("cn-1")
 	if swept, msg = p.RunTaskSweepNow(); swept != 1 || len(f.claims) != 1 {
 		t.Fatalf("解锁后应补上：swept=%d claims=%v msg=%s", swept, f.claims, msg)
+	}
+}
+
+func TestTaskSweepStopsBetweenRequests(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	requests := 0
+	client := &http.Client{Transport: roundTripFunc2(func(*http.Request) (*http.Response, error) {
+		requests++
+		cancel()
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
+			Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{"tasks":[]}}`))}, nil
+	})}
+	p := pool.New("")
+	for _, uid := range []string{"first", "second"} {
+		p.Add(&auth.Auth{UID: uid, AccessToken: "at"})
+	}
+	pn := New(Config{Pool: p, Upstream: &upstream.Client{ChatBaseCN: "https://cn.example", HTTP: client}})
+	swept, msg := pn.RunTaskSweep(ctx)
+	if requests != 1 || swept != 1 {
+		t.Fatalf("requests = %d, swept = %d (%s)", requests, swept, msg)
 	}
 }

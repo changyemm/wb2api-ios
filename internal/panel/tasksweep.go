@@ -6,6 +6,7 @@
 package panel
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -19,11 +20,19 @@ import (
 // 已禁用 / 国际区 / 企业版账号一个上游请求都不发（门控与任务中心扫描一致）；
 // 正在跑任务动作的账号本轮让位（与单任务 / 一键完成 / 成长队列共用 per-account 锁）。
 func (p *Panel) RunTaskSweepNow() (int, string) {
+	return p.RunTaskSweep(context.Background())
+}
+
+// RunTaskSweep observes gateway shutdown between accounts and upstream operations.
+func (p *Panel) RunTaskSweep(ctx context.Context) (int, string) {
 	if p.cfg.Pool == nil || p.cfg.Upstream == nil {
 		return 0, "账号池未接线"
 	}
 	var swept, busy, accepted, claimed, failed int
 	for _, st := range p.cfg.Pool.List() {
+		if ctx.Err() != nil {
+			break
+		}
 		if st.Disabled || st.Realm == "global" {
 			continue
 		}
@@ -35,7 +44,7 @@ func (p *Panel) RunTaskSweepNow() (int, string) {
 			busy++
 			continue
 		}
-		acc, cl, err := p.sweepAccount(a)
+		acc, cl, err := p.sweepAccount(ctx, a)
 		p.unlockAccount(st.UID)
 		swept++
 		accepted += acc
@@ -54,13 +63,19 @@ func (p *Panel) RunTaskSweepNow() (int, string) {
 // 领奖判据只用 progress（Task.Claimable）而不是 accept_status：后者会在回读时短暂转
 // completed 随后被整体回滚（见 autotask.go），据此领奖会误领。领奖本身幂等（重复领
 // 上游返回 already_claimed → 0 分 0 能），所以逐条失败只记 WARN 不中断，宁可多试一轮。
-func (p *Panel) sweepAccount(a *auth.Auth) (accepted, claimed int, err error) {
+func (p *Panel) sweepAccount(ctx context.Context, a *auth.Auth) (accepted, claimed int, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	label := logfmt.Label(a.UID, a.Nickname)
 	tasks, err := p.cfg.Upstream.ListTasks(a)
 	if err != nil {
 		return 0, 0, err
 	}
 	var partial error
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	mp, mpErr := p.cfg.Upstream.ListTasksMP(a)
 	if mpErr != nil {
 		partial = mpErr
@@ -68,7 +83,7 @@ func (p *Panel) sweepAccount(a *auth.Auth) (accepted, claimed int, err error) {
 	}
 
 	// 端标记不同，两种口径分开提交（缺 mp 头 accept 返回 task not found）。
-	if codes := acceptPendingCodes(tasks); len(codes) > 0 {
+	if codes := acceptPendingCodes(tasks); len(codes) > 0 && ctx.Err() == nil {
 		if err := p.cfg.Upstream.AcceptTasks(a, codes); err != nil {
 			partial = errors.Join(partial, err)
 			log.Printf("WARN: 补领清扫 %s 接受: %v", label, err)
@@ -76,7 +91,7 @@ func (p *Panel) sweepAccount(a *auth.Auth) (accepted, claimed int, err error) {
 			accepted += len(codes)
 		}
 	}
-	if codes := acceptPendingCodes(mp); len(codes) > 0 {
+	if codes := acceptPendingCodes(mp); len(codes) > 0 && ctx.Err() == nil {
 		if err := p.cfg.Upstream.AcceptTasksMP(a, codes); err != nil {
 			partial = errors.Join(partial, err)
 			log.Printf("WARN: 补领清扫 %s 接受(mp): %v", label, err)
@@ -95,6 +110,9 @@ func (p *Panel) sweepAccount(a *auth.Auth) (accepted, claimed int, err error) {
 		onlyMP[t.TaskCode] = false
 	}
 	for _, t := range append(append([]upstream.Task{}, tasks...), mp...) {
+		if ctx.Err() != nil {
+			break
+		}
 		if t.TaskCode == "" || seen[t.TaskCode] {
 			continue
 		}
@@ -117,7 +135,7 @@ func (p *Panel) sweepAccount(a *auth.Auth) (accepted, claimed int, err error) {
 		}
 		claimed++
 	}
-	return accepted, claimed, partial
+	return accepted, claimed, errors.Join(partial, ctx.Err())
 }
 
 // acceptPendingCodes 待接受的任务码：未领、未达标、未锁定、状态还不是 accepted/completed。

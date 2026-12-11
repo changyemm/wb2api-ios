@@ -469,7 +469,7 @@ func (m *taskJobManager) run(uid, jobID string, a *auth.Auth) {
 	}
 	// 等待执行期间可能重新登录过，开始时采用池中的最新凭证。
 	a = m.panel.cfg.Pool.AuthByUID(uid)
-	if a == nil || a.IsGlobal() {
+	if a == nil || a.IsGlobal() || !a.SupportsPersonalGrowth() {
 		m.finish(uid, jobID, "error", "账号不存在或不支持国区自动任务")
 		return
 	}
@@ -494,8 +494,12 @@ func (m *taskJobManager) run(uid, jobID string, a *auth.Auth) {
 			m.finish(uid, jobID, "interrupted", "成长任务已关闭")
 			return
 		}
-		accepted, claimed, err := m.panel.sweepAccount(a)
+		accepted, claimed, err := m.panel.sweepAccount(m.ctx, a)
 		message := fmt.Sprintf("已接受 %d 项，已领取 %d 项", accepted, claimed)
+		if m.ctx.Err() != nil {
+			m.finish(uid, jobID, "interrupted", message+"；服务关闭，任务已中断")
+			return
+		}
 		if err != nil {
 			m.finish(uid, jobID, "error", message + "；" + err.Error())
 			return

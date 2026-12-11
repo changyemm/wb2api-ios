@@ -8,11 +8,15 @@ import sys
 import tempfile
 
 
-def fetch(path, key=None):
+def fetch(path, key=None, payload=None):
     connection = http.client.HTTPConnection("127.0.0.1", 7863, timeout=8)
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     try:
-        connection.request("GET", path, headers=headers)
+        if payload is None:
+            connection.request("GET", path, headers=headers)
+        else:
+            headers["Content-Type"] = "application/json"
+            connection.request("POST", path, json.dumps(payload), headers)
         response = connection.getresponse()
         return response.status, response.read()
     finally:
@@ -51,10 +55,38 @@ def smoke(library_path):
                 assert fetch(endpoint, key + "-invalid")[0] == 401
                 assert fetch(endpoint, key)[0] == 200
             assert fetch("/v1/models")[0] == 401
+            config = "/panel/api/config"
+            path = Path(directory) / "config.json"
+            defaults = json.loads(path.read_text())["schedule"]
+            switches = ("checkin", "travel", "activity", "web_activity", "growth", "keepalive", "task_sweep")
+            assert all(defaults[name + "_enabled"] is False for name in switches)
+            assert defaults["balance_refresh_enabled"] and defaults["balance_refresh_minutes"] == 5
+            assert defaults["window_probe_enabled"]
+            assert fetch(config, key, {"schedule": {"web_activity_enabled": True, "future": 2**55+1}})[0] == 200
+            assert fetch(config, key, {"schedule": {"activity_enabled": False, "activity_hours": [0]}})[0] == 200
+            saved = path.read_bytes()
+            for invalid in ({"balance_refresh_minutes": 4}, {"checkin_hours": [None]},
+                            {"growth_enabled": None}, {"task_sweep_minutes": 2**60}):
+                assert fetch(config, key, {"schedule": invalid})[0] == 400
+                assert path.read_bytes() == saved
+            assert library.WBStop() == 0
+            # Simulate an older configuration that allowed editing fixed fields.
+            legacy = json.loads(saved)
+            legacy["schedule"].update(balance_refresh_enabled=False, window_probe_enabled=False)
+            del legacy["schedule"]["task_sweep_enabled"]
+            path.write_text(json.dumps(legacy))
+            assert library.WBStart(os.fsencode(directory)) == 0
+            code, body = fetch(config, key)
+            assert code == 200
+            settings = json.loads(body)
+            assert settings["mobile_schedule"] is True
+            schedule = settings["config"]["schedule"]
+            assert schedule == dict(defaults, web_activity_enabled=True, activity_hours=[0])
+            assert json.loads(path.read_text())["schedule"]["future"] == 2**55+1
         finally:
             assert library.WBStop() == 0
         assert not json.loads(read_export(library.WBJSON))["running"]
-    print("Gateway start/stop, key persistence, panel and bearer authentication passed.")
+    print("Gateway, authentication, schedule merge, validation and restart passed.")
 
 
 if __name__ == "__main__":

@@ -2446,3 +2446,49 @@ func stripJSCommentsAndStrings(src string) string {
 	}
 	return b.String()
 }
+
+func TestMobileScheduleFormSavesOnlyEdits(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node unavailable")
+	}
+	const script = `
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const src = fs.readFileSync('app.js', 'utf8');
+const field = type => ({type, dataset: {}});
+const elements = {
+  activity_enabled: field('checkbox'), web_activity_enabled: field('checkbox'),
+  balance_refresh_enabled: field('checkbox'), balance_refresh_minutes: field('number'),
+  include_disabled_in_tasks: field('checkbox'), api_key: field('password'),
+  ip_blacklist: field('text'),
+};
+const nodes = {
+  cfgForm: {dataset: {}, elements, querySelectorAll: () => []},
+  cfgKey: elements.api_key, cfgPath: {}, cfgNote: {}, mobileScheduleNote: {}, btnCfgSave: {},
+};
+const ctx = {
+  $: id => nodes[id], cfgLoaded: null, markDurationFields() {},
+  toast(msg) { throw Error(msg); },
+  api: async () => ({mobile_schedule: true, config: {api_key: 'existing', schedule: {
+    activity_enabled: true, web_activity_enabled: false,
+    balance_refresh_enabled: true, balance_refresh_minutes: 5,
+  }}}),
+};
+vm.createContext(ctx);
+vm.runInContext(src.slice(src.indexOf('const CFG_MAP'), src.indexOf('/* Go 时长字段即时校验')), ctx);
+(async () => {
+  await ctx.loadConfig();
+  assert.equal(nodes.cfgForm.dataset.mobileSchedule, 'true');
+  assert.equal(nodes.mobileScheduleNote.hidden, false);
+  assert.equal(elements.balance_refresh_enabled.disabled, true);
+  assert.equal(elements.balance_refresh_minutes.disabled, true);
+  assert.equal(elements.include_disabled_in_tasks.disabled, true);
+  elements.activity_enabled.checked = false;
+  assert.deepEqual(JSON.parse(JSON.stringify(ctx.collectConfig())), {schedule: {activity_enabled: false}});
+})().catch(e => { console.error(e); process.exit(1); });`
+	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+		t.Fatalf("mobile schedule form: %v\n%s", err, out)
+	}
+}

@@ -70,6 +70,7 @@ server.exe
 !README-APP.md
 !/app-设计构思.md
 !/app-自检记录.md
+!/app-自检报告.md
 /app/Generated/
 /app/*.xcodeproj/
 /build/

@@ -548,6 +548,11 @@ func (s *Scheduler) Run(ctx context.Context) {
 		if !sleepCtx(ctx, wakeupGraceDelay) {
 			return // 开机瞬间网络/DNS 可能未就绪（同 issue #152 的宽限口径）
 		}
+		select {
+		case <-s.rearmSchedule:
+			missed = s.missedToday(cst.Now())
+		default:
+		}
 		s.runBatch(ctx, missed)
 		s.markRan(missed, cst.Now())
 	}
@@ -574,6 +579,16 @@ func (s *Scheduler) Run(ctx context.Context) {
 			// 的窗口里（issue #152）；准点触发零延迟不受影响。
 			if !awaitWakeupGrace(ctx, next) {
 				return // ctx 取消：放弃本批，优雅退出
+			}
+			// The config may have changed while the timer fired or during the grace period.
+			select {
+			case <-s.rearmSchedule:
+				at, current := s.nextWake(next.Add(-time.Nanosecond))
+				if !at.Equal(next) {
+					continue
+				}
+				kinds = current
+			default:
 			}
 			// 唤醒时全部并行派发：每类一个 goroutine，慢任务族（如活跃上报
 			// 多号 × 间隔 ≈ 数分钟睡眠）不再阻塞同槽其他任务族；返回前等全部
