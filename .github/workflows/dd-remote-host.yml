@@ -1,0 +1,85 @@
+# DD远程静默改版：云端编译安卓被控端 APK。只在 dd-remote/ 有改动时跑，不影响 workbuddy/ 项目。
+name: dd-remote-host
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "dd-remote/**"
+      - ".github/workflows/dd-remote-host.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-host-apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install pinned NDK and CMake
+        run: |
+          sdkmanager --install "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: dd-remote/host/android/tsnet/go.mod
+
+      - name: Signing keystore (fixed secret if configured, otherwise throwaway)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.DD_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.DD_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.DD_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.DD_KEY_PASSWORD }}
+        run: |
+          umask 077
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/dd-release.jks"
+            echo "DDREMOTE_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "DDREMOTE_KEY_ALIAS=${KEY_ALIAS:-ddremote}" >> "$GITHUB_ENV"
+            echo "DDREMOTE_KEY_PASSWORD=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+          else
+            # No fixed key configured: generate a throwaway one. The signature changes every build,
+            # so each new APK needs the old one uninstalled first. Configure the DD_* secrets for a stable key.
+            keytool -genkeypair -keystore "$RUNNER_TEMP/dd-release.jks" -storetype JKS \
+              -alias ddremote -keyalg RSA -keysize 2048 -validity 10950 \
+              -storepass ddremote-silent -keypass ddremote-silent \
+              -dname "CN=DD-Remote Silent Edition"
+            echo "DDREMOTE_KEYSTORE_PASSWORD=ddremote-silent" >> "$GITHUB_ENV"
+            echo "DDREMOTE_KEY_ALIAS=ddremote" >> "$GITHUB_ENV"
+            echo "DDREMOTE_KEY_PASSWORD=ddremote-silent" >> "$GITHUB_ENV"
+          fi
+          echo "DDREMOTE_KEYSTORE=$RUNNER_TEMP/dd-release.jks" >> "$GITHUB_ENV"
+
+      - name: Build tsnet helper and host APK
+        working-directory: dd-remote
+        run: |
+          scripts/build-tsnet.sh
+          cd host/android
+          ./gradlew -q :app:assembleRelease
+
+      - name: Collect APK
+        run: |
+          version=$(tr -d '[:space:]' < dd-remote/VERSION)
+          mkdir -p dist
+          cp dd-remote/host/android/app/build/outputs/apk/release/app-release.apk \
+            "dist/DD-Remote-Host-$version-android.apk"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dd-remote-host-apk
+          path: dist/*.apk
+          if-no-files-found: error
